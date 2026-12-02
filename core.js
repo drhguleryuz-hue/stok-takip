@@ -142,7 +142,7 @@ const Core = (function () {
     return { move: m, deficit };
   }
 
-  function lastActive() { for (let i = S.moves.length - 1; i >= 0; i--) if (!S.moves[i].undone) return S.moves[i]; return null; }
+  function lastActive() { for (let i = S.moves.length - 1; i >= 0; i--) if (!S.moves[i].undone && !S.moves[i].locked) return S.moves[i]; return null; }
   function undoLast() {
     const m = lastActive(); if (!m) throw new Error('Geri alınacak işlem yok');
     const ch = newCh();
@@ -164,6 +164,21 @@ const Core = (function () {
     }
     return { soon, expired, next };
   }
+
+  // Ürünü tamamen siler (stok 0 olsa da olmasa da). keepHistory: hareket kayıtları kalır ama geri alınamaz.
+  function deleteProduct(barcode, opt) {
+    const p = S.products[barcode]; if (!p) throw new Error('Ürün bulunamadı');
+    const ch = newCh(); ch.deleted = { products: [barcode], lots: [], moves: [] };
+    for (const l of lotsOf(barcode)) { delete S.lots[l.id]; ch.deleted.lots.push(l.id); }
+    delete S.products[barcode];
+    if (opt && opt.keepHistory) {
+      for (const m of S.moves) if (m.barcode === barcode && !m.locked) { m.locked = true; touch(ch, 'moves', m); }
+    } else {
+      S.moves = S.moves.filter((m) => { if (m.barcode !== barcode) return true; ch.deleted.moves.push(m.id); return false; });
+    }
+    commit(ch);
+  }
+  const movesOf = (b) => S.moves.filter((m) => m.barcode === b).length;
 
   // Kişiler
   function personData(d) {
@@ -263,7 +278,7 @@ const Core = (function () {
 
   return {
     S, setCommit: (f) => { commit = f; }, uid, todayISO, addDays, fmtDate, fmtTs, ageOf, setting, setSetting, setMeta,
-    lotsOf, stockOf, createProduct, renameProduct, newManualCode, codeLabel, addIn, out, waste, setLastQty, undoLast, lastActive, expiryInfo,
+    lotsOf, stockOf, createProduct, renameProduct, deleteProduct, movesOf, newManualCode, codeLabel, addIn, out, waste, setLastQty, undoLast, lastActive, expiryInfo,
     addPerson, updatePerson, deletePerson, exportAll, importAll, stockCSV, movesCSV, peopleCSV, dueBackup, negId, TYPE_TR,
   };
 })();

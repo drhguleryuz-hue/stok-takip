@@ -116,6 +116,13 @@
       o.querySelector('#c_no').onclick = () => { o.close(); resolve(false); };
     });
   }
+  function choiceBox(title, text, buttons) {
+    return new Promise((resolve) => {
+      const o = overlay('<h2>' + esc(title) + '</h2><div>' + esc(text) + '</div>' + buttons.map((b, i) => '<button class="btn ' + (b.cls || '') + '" data-i="' + i + '">' + esc(b.t) + '</button>').join('') + '<button class="btn sec" id="ch_no">Vazgeç</button>', true, () => resolve(null));
+      o.querySelectorAll('[data-i]').forEach((b) => (b.onclick = () => { o.close(); resolve(buttons[Number(b.dataset.i)].v); }));
+      o.querySelector('#ch_no').onclick = () => { o.close(); resolve(null); };
+    });
+  }
   const fmtDT = (ts) => Core.fmtTs(ts);
   const sktText = (skt) => (skt ? Core.fmtDate(skt) : 'SKT yok');
 
@@ -189,12 +196,19 @@
     const p = S.products[code]; if (!p) return;
     const tot = Core.stockOf(code);
     const o = overlay('<h2>' + esc(p.name) + '</h2><div class="mu">' + esc(p.manual ? 'Barkodsuz ürün' : code) + '</div><div style="margin:8px 0;font-size:20px">Toplam: <b class="' + (tot < 0 ? 'red' : '') + '">' + tot + '</b></div>' + lotTable(code) +
-      '<button class="btn" id="p_w">Elle düş (kırıldı / zayi)</button><button class="btn sec" id="p_r">Adı düzenle</button><button class="btn sec" id="p_c">Kapat</button>');
+      '<button class="btn" id="p_w">Elle düş (kırıldı / zayi)</button><button class="btn sec" id="p_r">Adı düzenle</button><button class="btn dng" id="p_d">Ürünü sil</button><button class="btn sec" id="p_c">Kapat</button>');
     o.onclick = (e) => { if (e.target === o) o.close(); };
     o.querySelector('#p_c').onclick = () => o.close();
     o.querySelector('#p_r').onclick = async () => {
       const v = await formModal({ title: 'Ürün adı', fields: [{ k: 'name', label: 'Ürün adı', value: p.name }], ok: 'Kaydet', validate: (v) => { if (!v.name.trim()) throw new Error('Ad boş olamaz'); } });
       if (v) { Core.renameProduct(code, v.name); o.close(); render(); toast('Ad güncellendi'); }
+    };
+    o.querySelector('#p_d').onclick = async () => {
+      const n = Core.movesOf(code), t = Core.stockOf(code);
+      const btns = n ? [{ v: 'keep', t: 'Sil, hareket geçmişi kalsın', cls: 'dng' }, { v: 'all', t: 'Sil, hareket geçmişiyle birlikte', cls: 'dng' }] : [{ v: 'all', t: 'Evet, sil', cls: 'dng' }];
+      const c = await choiceBox('Ürün silinsin mi?', p.name + ' tamamen silinecek.' + (t !== 0 ? ' Stokta görünen ' + t + ' adet de silinir.' : '') + (n ? ' Bu ürüne ait ' + n + ' hareket kaydı var. "Geçmiş kalsın" derseniz kayıtlar listelerde görünür ama geri alınamaz.' : '') + ' Bu işlem geri alınamaz.', btns);
+      if (!c) return;
+      try { Core.deleteProduct(code, { keepHistory: c === 'keep' }); o.close(); render(); toast('Ürün silindi'); } catch (e) { toast(e.message, 'err'); }
     };
     o.querySelector('#p_w').onclick = async () => {
       const lots = Core.lotsOf(code).filter((l) => l.qty > 0 && l.id !== Core.negId(code)).sort((a, b) => (a.skt || '9999').localeCompare(b.skt || '9999'));
@@ -260,7 +274,7 @@
     if (m.type === 'waste') sub += ' · ' + esc(m.reason || '') + (m.note ? ' · ' + esc(m.note) : '');
     if (showPerson && m.personName) sub += ' · ' + esc(m.personName);
     if (m.type === 'in' && (m.lot || m.skt)) sub += ' · Lot ' + esc(m.lot || '—') + ' · ' + sktText(m.skt);
-    return '<div class="row' + (m.undone ? ' struck' : '') + '"><div class="grow"><b>' + esc(m.name) + '</b><div class="mv">' + sub + (m.undone ? ' · GERİ ALINDI' : '') + '</div><div class="mv">' + fmtDT(m.ts) + '</div></div><div class="qty ' + cls + '" style="font-size:20px">' + sign + m.qty + '</div></div>';
+    return '<div class="row' + (m.undone ? ' struck' : '') + '"><div class="grow"><b>' + esc(m.name) + '</b><div class="mv">' + sub + (m.undone ? ' · GERİ ALINDI' : '') + (!S.products[m.barcode] ? ' · ürün silindi' : '') + '</div><div class="mv">' + fmtDT(m.ts) + '</div></div><div class="qty ' + cls + '" style="font-size:20px">' + sign + m.qty + '</div></div>';
   }
   function viewPerson() {
     const p = S.people[personId];
