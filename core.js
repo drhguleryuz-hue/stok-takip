@@ -31,12 +31,17 @@ const Core = (function () {
   function setMeta(k, v) { S.meta[k] = v; const ch = newCh(); ch.meta.push({ k, v }); commit(ch); }
   function setSetting(k, v) { setMeta('settings', Object.assign({}, S.meta.settings || {}, { [k]: v })); }
 
-  function createProduct(barcode, name) {
+  const newManualCode = () => 'M-' + uid();
+  const codeLabel = (b) => (S.products[b] && S.products[b].manual ? 'Barkodsuz' : b);
+  function createProduct(barcode, name, opts) {
     barcode = String(barcode || '').trim(); name = String(name || '').trim();
     if (!barcode) throw new Error('Barkod boş');
     if (!name) throw new Error('Ürün adı boş');
     if (S.products[barcode]) throw new Error('Bu barkod zaten kayıtlı');
+    const dup = Object.values(S.products).find((x) => x.name.toLocaleLowerCase('tr') === name.toLocaleLowerCase('tr'));
+    if (opts && opts.manual && dup) throw new Error('Bu isimde bir ürün zaten var: ' + dup.name);
     const p = { barcode, name, created: Date.now() };
+    if (opts && opts.manual) p.manual = true;
     S.products[barcode] = p; const ch = newCh(); ch.products.push(p); commit(ch); return p;
   }
   function renameProduct(barcode, name) {
@@ -52,14 +57,12 @@ const Core = (function () {
     return q;
   }
 
-  // Giriş: önce varsa eksi bakiyeyi kapatır, kalanı lot+SKT'ye göre partiye ekler.
-  function addIn(barcode, qty, opt) {
-    opt = opt || {}; qty = posQty(qty);
-    const p = S.products[barcode]; if (!p) throw new Error('Ürün kayıtlı değil');
-    const ch = newCh(), allocs = [];
-    const lot = String(opt.lot || '').trim(), skt = opt.skt || null;
+  function checkSkt(skt) {
     if (!skt || !/^\d{4}-\d{2}-\d{2}$/.test(skt) || skt < '2000-01-01') throw new Error('Son kullanma tarihi (SKT) girilmeden stok eklenemez');
-    const neg = S.lots[negId(barcode)];
+  }
+  // Giriş: önce varsa eksi bakiyeyi kapatır, kalanı lot+SKT'ye göre partiye ekler.
+  function allocIn(ch, barcode, qty, lot, skt) {
+    const allocs = [], neg = S.lots[negId(barcode)];
     let rest = qty;
     if (neg && neg.qty < 0) {
       const a = Math.min(rest, -neg.qty); neg.qty += a; rest -= a;
@@ -70,24 +73,30 @@ const Core = (function () {
       if (!l) { l = { id: uid(), barcode, lot, skt, qty: 0, created: Date.now() }; S.lots[l.id] = l; }
       l.qty += rest; allocs.push({ lotId: l.id, qty: rest }); touch(ch, 'lots', l);
     }
+    return allocs;
+  }
+  function addIn(barcode, qty, opt) {
+    opt = opt || {}; qty = posQty(qty);
+    const p = S.products[barcode]; if (!p) throw new Error('Ürün kayıtlı değil');
+    const lot = String(opt.lot || '').trim(), skt = opt.skt || null;
+    checkSkt(skt);
+    const ch = newCh(), allocs = allocIn(ch, barcode, qty, lot, skt);
     const m = mkMove('in', p, qty, { lot, skt, allocs });
     S.moves.push(m); touch(ch, 'moves', m); commit(ch);
     return { move: m };
   }
 
   // Çıkış/zayi: SKT'si en yakın partiden başlar (FEFO). Yetmezse eksiye düşer.
-  function takeOut(type, barcode, qty, extra) {
-    extra = extra || {}; qty = posQty(qty);
-    const p = S.products[barcode]; if (!p) throw new Error('Ürün kayıtlı değil');
+  function allocOut(ch, barcode, qty, lotId) {
     let cand = lotsOf(barcode).filter((l) => l.id !== negId(barcode) && l.qty > 0);
-    if (extra.lotId) {
-      const s = cand.find((l) => l.id === extra.lotId);
+    if (lotId) {
+      const s = cand.find((l) => l.id === lotId);
       if (!s) throw new Error('Seçilen partide stok yok');
       if (qty > s.qty) throw new Error('Bu partide yalnızca ' + s.qty + ' adet var');
       cand = [s];
     }
     cand.sort(sortFEFO);
-    const ch = newCh(), allocs = []; let rest = qty;
+    const allocs = []; let rest = qty;
     for (const l of cand) {
       if (rest <= 0) break;
       const t = Math.min(l.qty, rest); l.qty -= t; rest -= t;
@@ -99,16 +108,39 @@ const Core = (function () {
       if (!n) { n = { id: negId(barcode), barcode, lot: '', skt: null, qty: 0, created: Date.now() }; S.lots[n.id] = n; }
       n.qty -= rest; deficit = rest; allocs.push({ lotId: n.id, qty: rest }); touch(ch, 'lots', n);
     }
-    const info = { allocs };
+    return { allocs, deficit };
+  }
+  function takeOut(type, barcode, qty, extra) {
+    extra = extra || {}; qty = posQty(qty);
+    const p = S.products[barcode]; if (!p) throw new Error('Ürün kayıtlı değil');
+    const ch = newCh(), r = allocOut(ch, barcode, qty, extra.lotId);
+    const info = { allocs: r.allocs };
     if (extra.person) { info.personId = extra.person.id; info.personName = extra.person.name + ' ' + extra.person.surname; }
     if (extra.reason) info.reason = extra.reason;
     if (extra.note) info.note = String(extra.note).trim();
     const m = mkMove(type, p, qty, info);
     S.moves.push(m); touch(ch, 'moves', m); commit(ch);
-    return { move: m, deficit };
+    return { move: m, deficit: r.deficit };
   }
   const out = (b, q, person) => takeOut('out', b, q, { person });
   const waste = (b, q, o) => takeOut('waste', b, q, { reason: o.reason, note: o.note, lotId: o.lotId });
+
+  // Son okutmanın adedini DEĞİŞTİRİR (üstüne eklemez): okutup "5 adet" derseniz toplam 5 olur.
+  function setLastQty(qty) {
+    qty = posQty(qty);
+    const m = lastActive(); if (!m) throw new Error('Düzeltilecek işlem yok');
+    if (m.type === 'waste') throw new Error('Elle düşme sonradan değiştirilemez; geri alıp yeniden girin');
+    const ch = newCh();
+    for (const a of m.allocs) {
+      const l = S.lots[a.lotId]; if (!l) continue;
+      l.qty += (m.type === 'in' ? -a.qty : a.qty); touch(ch, 'lots', l);
+    }
+    let deficit = 0;
+    if (m.type === 'in') m.allocs = allocIn(ch, m.barcode, qty, m.lot || '', m.skt || null);
+    else { const r = allocOut(ch, m.barcode, qty); m.allocs = r.allocs; deficit = r.deficit; }
+    m.qty = qty; m.edited = true; touch(ch, 'moves', m); commit(ch);
+    return { move: m, deficit };
+  }
 
   function lastActive() { for (let i = S.moves.length - 1; i >= 0; i--) if (!S.moves[i].undone) return S.moves[i]; return null; }
   function undoLast() {
@@ -141,14 +173,13 @@ const Core = (function () {
       idNo: String(d.idNo || '').trim().replace(/\s+/g, ''),
     };
     if (!o.name || !o.surname) throw new Error('Ad ve soyad gerekli');
-    if (!o.birth) throw new Error('Doğum tarihi gerekli');
-    if (o.birth > todayISO()) throw new Error('Doğum tarihi gelecekte olamaz');
-    if (!o.idNo) throw new Error('Kimlik veya pasaport numarası gerekli');
-    if (o.idType === 'TC' && !/^\d{11}$/.test(o.idNo)) throw new Error('T.C. kimlik numarası 11 haneli rakam olmalı');
+    if (o.birth && o.birth > todayISO()) throw new Error('Doğum tarihi gelecekte olamaz');
+    if (o.idNo && o.idType === 'TC' && !/^\d{11}$/.test(o.idNo)) throw new Error('T.C. kimlik numarası 11 haneli rakam olmalı');
     return o;
   }
   function dupId(o, exceptId) {
-    return Object.values(S.people).find((x) => x.id !== exceptId && x.idNo.toLowerCase() === o.idNo.toLowerCase());
+    if (!o.idNo) return null;
+    return Object.values(S.people).find((x) => x.id !== exceptId && x.idNo && x.idNo.toLowerCase() === o.idNo.toLowerCase());
   }
   function addPerson(d) {
     const o = personData(d); if (dupId(o)) throw new Error('Bu numarayla kayıtlı kişi var: ' + dupId(o).name + ' ' + dupId(o).surname);
@@ -203,21 +234,21 @@ const Core = (function () {
     const rows = [['Barkod', 'Ürün', 'Lot', 'SKT', 'Parti adedi', 'Ürün toplamı']];
     Object.values(S.products).sort((a, b) => a.name.localeCompare(b.name, 'tr')).forEach((p) => {
       const ls = lotsOf(p.barcode).filter((l) => l.qty !== 0).sort(sortFEFO), tot = stockOf(p.barcode);
-      if (!ls.length) rows.push([p.barcode, p.name, '', '', 0, tot]);
-      ls.forEach((l, i) => rows.push([p.barcode, p.name, l.lot, fmtDate(l.skt), l.qty, i === 0 ? tot : '']));
+      if (!ls.length) rows.push([codeLabel(p.barcode), p.name, '', '', 0, tot]);
+      ls.forEach((l, i) => rows.push([codeLabel(p.barcode), p.name, l.lot, fmtDate(l.skt), l.qty, i === 0 ? tot : '']));
     });
     return toCSV(rows);
   }
   function movesCSV() {
     const rows = [['Tarih', 'İşlem', 'Barkod', 'Ürün', 'Adet', 'Kişi', 'Neden', 'Not', 'Lot', 'SKT', 'Geri alındı']];
-    S.moves.slice().reverse().forEach((m) => rows.push([fmtTs(m.ts), TYPE_TR[m.type], m.barcode, m.name, m.qty,
+    S.moves.slice().reverse().forEach((m) => rows.push([fmtTs(m.ts), TYPE_TR[m.type], codeLabel(m.barcode), m.name, m.qty,
       m.personName || '', m.reason || '', m.note || '', m.lot || '', fmtDate(m.skt), m.undone ? 'Evet' : '']));
     return toCSV(rows);
   }
   function peopleCSV() {
     const rows = [['Ad', 'Soyad', 'Doğum tarihi', 'Yaş', 'Kimlik türü', 'Kimlik/Pasaport no']];
     Object.values(S.people).sort((a, b) => (a.name + a.surname).localeCompare(b.name + b.surname, 'tr'))
-      .forEach((p) => rows.push([p.name, p.surname, fmtDate(p.birth), ageOf(p.birth), p.idType === 'TC' ? 'T.C. Kimlik' : 'Pasaport', p.idNo]));
+      .forEach((p) => rows.push([p.name, p.surname, fmtDate(p.birth), ageOf(p.birth), p.idNo ? (p.idType === 'TC' ? 'T.C. Kimlik' : 'Pasaport') : '', p.idNo]));
     return toCSV(rows);
   }
 
@@ -232,7 +263,7 @@ const Core = (function () {
 
   return {
     S, setCommit: (f) => { commit = f; }, uid, todayISO, addDays, fmtDate, fmtTs, ageOf, setting, setSetting, setMeta,
-    lotsOf, stockOf, createProduct, renameProduct, addIn, out, waste, undoLast, lastActive, expiryInfo,
+    lotsOf, stockOf, createProduct, renameProduct, newManualCode, codeLabel, addIn, out, waste, setLastQty, undoLast, lastActive, expiryInfo,
     addPerson, updatePerson, deletePerson, exportAll, importAll, stockCSV, movesCSV, peopleCSV, dueBackup, negId, TYPE_TR,
   };
 })();

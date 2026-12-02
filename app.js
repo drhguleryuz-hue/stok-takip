@@ -41,6 +41,28 @@
     } catch (e) { toast('Kayıt hatası: ' + e.message, 'err'); }
   });
 
+  // ---------- Telefonun geri tuşu ----------
+  // Her pencere/ekran bir "katman". Geri tuşu en üstteki katmanı kapatır; katman kalmayınca uygulamadan çıkar.
+  const Nav = (function () {
+    const layers = [], q = []; let busy = false, waiting = false, timer = null;
+    function pump() {
+      if (busy || !q.length) return;
+      const op = q.shift();
+      if (op === 'push') { history.pushState({ l: 1 }, ''); pump(); }
+      else {
+        busy = true; waiting = true; history.back();
+        timer = setTimeout(() => { if (waiting) { waiting = false; busy = false; pump(); } }, 600);
+      }
+    }
+    function push(onBack) { const l = { onBack }; layers.push(l); q.push('push'); pump(); return l; }
+    function drop(l) { if (!l) return; const i = layers.indexOf(l); if (i < 0) return; layers.splice(i, 1); q.push('back'); pump(); }
+    window.addEventListener('popstate', () => {
+      if (waiting) { waiting = false; busy = false; clearTimeout(timer); pump(); return; }
+      const l = layers.pop(); if (l) l.onBack();
+    });
+    return { push, drop, depth: () => layers.length };
+  })();
+
   // ---------- Küçük yardımcılar ----------
   function toast(msg, kind) {
     const d = document.createElement('div'); d.textContent = msg; if (kind) d.className = kind;
@@ -56,10 +78,13 @@
     } catch (e) { /* ses yoksa sessiz geç */ }
     if (navigator.vibrate) navigator.vibrate(60);
   }
-  function overlay(html, top) {
+  function overlay(html, top, onBack) {
     const o = document.createElement('div'); o.className = 'ov' + (top ? ' top' : '');
     o.innerHTML = '<div class="sheet">' + html + '</div>';
-    $('#modals').appendChild(o); return o;
+    $('#modals').appendChild(o);
+    const layer = Nav.push(() => { o.remove(); if (onBack) onBack(); });
+    o.close = () => { o.remove(); Nav.drop(layer); };
+    return o;
   }
   // Form penceresi: değerleri verir, vazgeçilirse null
   function formModal(cfg) {
@@ -71,9 +96,9 @@
         return '<label for="' + id + '">' + esc(x.label) + '</label>' + inp;
       }).join('');
       const o = overlay('<h2>' + esc(cfg.title) + '</h2>' + (cfg.intro ? '<div class="mu">' + esc(cfg.intro) + '</div>' : '') + f +
-        '<div class="err-t" id="f_err"></div><button class="btn" id="f_ok">' + esc(cfg.ok || 'Tamam') + '</button><button class="btn sec" id="f_no">Vazgeç</button>', true);
+        '<div class="err-t" id="f_err"></div><button class="btn" id="f_ok">' + esc(cfg.ok || 'Tamam') + '</button><button class="btn sec" id="f_no">Vazgeç</button>', true, () => resolve(null));
       const first = o.querySelector('input,select'); if (first) setTimeout(() => first.focus(), 50);
-      const done = (v) => { o.remove(); resolve(v); };
+      const done = (v) => { o.close(); resolve(v); };
       o.querySelector('#f_no').onclick = () => done(null);
       const submit = () => {
         const v = {}; cfg.fields.forEach((x) => (v[x.k] = o.querySelector('#f_' + x.k).value));
@@ -86,9 +111,9 @@
   }
   function confirmBox(title, text, ok, danger) {
     return new Promise((resolve) => {
-      const o = overlay('<h2>' + esc(title) + '</h2><div>' + esc(text) + '</div><button class="btn' + (danger ? ' dng' : '') + '" id="c_ok">' + esc(ok || 'Evet') + '</button><button class="btn sec" id="c_no">Vazgeç</button>', true);
-      o.querySelector('#c_ok').onclick = () => { o.remove(); resolve(true); };
-      o.querySelector('#c_no').onclick = () => { o.remove(); resolve(false); };
+      const o = overlay('<h2>' + esc(title) + '</h2><div>' + esc(text) + '</div><button class="btn' + (danger ? ' dng' : '') + '" id="c_ok">' + esc(ok || 'Evet') + '</button><button class="btn sec" id="c_no">Vazgeç</button>', true, () => resolve(false));
+      o.querySelector('#c_ok').onclick = () => { o.close(); resolve(true); };
+      o.querySelector('#c_no').onclick = () => { o.close(); resolve(false); };
     });
   }
   const fmtDT = (ts) => Core.fmtTs(ts);
@@ -96,6 +121,16 @@
 
   // ---------- Durum ----------
   let tab = 'stok', personId = null, stokFilter = 'all', stokQ = '', kisiQ = '', hFilter = 'all', hLimit = 100;
+  let tabLayer = null, personLayer = null;
+  function goTab(t) {
+    if (personLayer) { Nav.drop(personLayer); personLayer = null; }
+    personId = null;
+    if (t === 'stok') { if (tabLayer) { Nav.drop(tabLayer); tabLayer = null; } }
+    else if (!tabLayer) tabLayer = Nav.push(() => { tab = 'stok'; tabLayer = null; render(); });
+    tab = t; render();
+  }
+  function enterPerson(id) { personId = id; personLayer = Nav.push(() => { personLayer = null; personId = null; render(); }); render(); }
+  function leavePerson() { if (personLayer) { Nav.drop(personLayer); personLayer = null; } personId = null; render(); }
   const TITLES = { stok: 'Genel Stok', giris: 'Stok Girişi', kisi: 'Kişiler', hareket: 'Hareket Geçmişi', yedek: 'Yedek ve Ayarlar' };
 
   function render() {
@@ -138,7 +173,7 @@
       if (r.ex.expired) b += '<span class="badge br">⛔ ' + r.ex.expired + ' adedin SKT\'si geçti</span>';
       if (r.ex.soon) b += '<span class="badge bo">⏳ ' + r.ex.soon + ' adedin SKT\'si yaklaşıyor</span>';
       if (r.tot < 0) b += '<span class="badge br">Eksi stok</span>';
-      return '<div class="row' + (r.tot < 0 ? ' neg' : '') + '" data-act="prod" data-b="' + esc(r.p.barcode) + '"><div class="grow"><b>' + esc(r.p.name) + '</b><small>' + esc(r.p.barcode) + '</small><div>' + b + '</div></div><div class="qty' + (r.tot < 0 ? ' red' : '') + '">' + r.tot + '</div></div>';
+      return '<div class="row' + (r.tot < 0 ? ' neg' : '') + '" data-act="prod" data-b="' + esc(r.p.barcode) + '"><div class="grow"><b>' + esc(r.p.name) + '</b><small>' + esc(r.p.manual ? 'Barkodsuz ürün' : r.p.barcode) + '</small><div>' + b + '</div></div><div class="qty' + (r.tot < 0 ? ' red' : '') + '">' + r.tot + '</div></div>';
     }).join('');
   }
   function lotTable(code) {
@@ -153,13 +188,13 @@
   function openProduct(code) {
     const p = S.products[code]; if (!p) return;
     const tot = Core.stockOf(code);
-    const o = overlay('<h2>' + esc(p.name) + '</h2><div class="mu">' + esc(code) + '</div><div style="margin:8px 0;font-size:20px">Toplam: <b class="' + (tot < 0 ? 'red' : '') + '">' + tot + '</b></div>' + lotTable(code) +
+    const o = overlay('<h2>' + esc(p.name) + '</h2><div class="mu">' + esc(p.manual ? 'Barkodsuz ürün' : code) + '</div><div style="margin:8px 0;font-size:20px">Toplam: <b class="' + (tot < 0 ? 'red' : '') + '">' + tot + '</b></div>' + lotTable(code) +
       '<button class="btn" id="p_w">Elle düş (kırıldı / zayi)</button><button class="btn sec" id="p_r">Adı düzenle</button><button class="btn sec" id="p_c">Kapat</button>');
-    o.onclick = (e) => { if (e.target === o) o.remove(); };
-    o.querySelector('#p_c').onclick = () => o.remove();
+    o.onclick = (e) => { if (e.target === o) o.close(); };
+    o.querySelector('#p_c').onclick = () => o.close();
     o.querySelector('#p_r').onclick = async () => {
       const v = await formModal({ title: 'Ürün adı', fields: [{ k: 'name', label: 'Ürün adı', value: p.name }], ok: 'Kaydet', validate: (v) => { if (!v.name.trim()) throw new Error('Ad boş olamaz'); } });
-      if (v) { Core.renameProduct(code, v.name); o.remove(); render(); toast('Ad güncellendi'); }
+      if (v) { Core.renameProduct(code, v.name); o.close(); render(); toast('Ad güncellendi'); }
     };
     o.querySelector('#p_w').onclick = async () => {
       const lots = Core.lotsOf(code).filter((l) => l.qty > 0 && l.id !== Core.negId(code)).sort((a, b) => (a.skt || '9999').localeCompare(b.skt || '9999'));
@@ -176,7 +211,7 @@
       if (!v) return;
       try {
         const r = Core.waste(code, Number(v.qty), { reason: v.reason, note: v.note, lotId: v.lotId || undefined });
-        o.remove(); render(); toast(r.move.qty + ' adet düşüldü (' + v.reason + ')', r.deficit ? 'warn' : '');
+        o.close(); render(); toast(r.move.qty + ' adet düşüldü (' + v.reason + ')', r.deficit ? 'warn' : '');
         if (r.deficit) toast('Stok yetmedi, ' + r.deficit + ' adet eksiye düştü', 'warn');
       } catch (e) { toast(e.message, 'err'); }
     };
@@ -187,8 +222,8 @@
     return backupBanner() + '<div class="card"><b>Bu seferki ürünlerin parti bilgisi</b><div class="mu">SKT\'yi buraya yazarsanız okuttuğunuz her ürün bu parti bilgisiyle eklenir. <b>Boş bırakırsanız</b> her ürünü okutunca lot/SKT ekranı kendiliğinden açılır. SKT girilmeden stok eklenemez.</div>' +
       '<label for="in-lot">Seri / Lot no</label><input id="in-lot" autocomplete="off" value="' + esc(giris.lot) + '">' +
       '<label for="in-skt">Son kullanma tarihi (SKT)</label><input id="in-skt" type="date" value="' + esc(giris.skt) + '"></div>' +
-      '<button class="btn" data-act="start-in">📷 Kamerayı aç, okutarak stok ekle</button>' +
-      '<div class="mu" style="margin:6px 2px">Her okutma +1 adet ekler. Aynı ürünü art arda saymak için kodu kameradan bir an uzaklaştırıp tekrar gösterin. Çok adet için okutma sonrası çıkan +5, +10 veya "Adet" düğmesini kullanın.</div>';
+      '<button class="btn" data-act="start-in">📷 Kamerayı aç, okutarak stok ekle</button><button class="btn sec" data-act="manual-in">✍️ Barkodsuz ürün ekle / elle ürün seç</button>' +
+      '<div class="mu" style="margin:6px 2px">Her okutma 1 adet ekler. Aynı ürünü art arda saymak için kodu kameradan bir an uzaklaştırıp tekrar gösterin. Çok adet için okutmadan sonra çıkan "Adet gir" düğmesini kullanın: yazdığınız sayı o okutmanın adedi olur, üstüne eklenmez.</div>';
   }
   const giris = { lot: '', skt: '' };
 
@@ -197,10 +232,10 @@
   function personFields(p) {
     p = p || {};
     return [
-      { k: 'name', label: 'Ad', value: p.name }, { k: 'surname', label: 'Soyad', value: p.surname },
-      { k: 'birth', label: 'Doğum tarihi', type: 'date', value: p.birth, max: Core.todayISO() },
-      { k: 'idType', label: 'Belge türü', type: 'select', value: p.idType || 'TC', options: ID_OPTS },
-      { k: 'idNo', label: 'Kimlik / pasaport numarası', value: p.idNo },
+      { k: 'name', label: 'Ad *', value: p.name }, { k: 'surname', label: 'Soyad *', value: p.surname },
+      { k: 'birth', label: 'Doğum tarihi (isteğe bağlı)', type: 'date', value: p.birth, max: Core.todayISO() },
+      { k: 'idType', label: 'Belge türü (isteğe bağlı)', type: 'select', value: p.idType || 'TC', options: ID_OPTS },
+      { k: 'idNo', label: 'Kimlik / pasaport numarası (isteğe bağlı)', value: p.idNo },
     ];
   }
   function viewKisi() {
@@ -210,8 +245,14 @@
     const el = $('#kisi-list'); if (!el) return;
     const q = kisiQ.trim().toLocaleLowerCase('tr');
     const ps = Object.values(S.people).filter((p) => !q || (p.name + ' ' + p.surname + ' ' + p.idNo).toLocaleLowerCase('tr').includes(q)).sort((a, b) => trSort(a.name + a.surname, b.name + b.surname));
-    el.innerHTML = ps.length ? ps.map((p) => '<div class="row" data-act="open-person" data-id="' + esc(p.id) + '"><div class="grow"><b>' + esc(p.name + ' ' + p.surname) + '</b><small>' + Core.ageOf(p.birth) + ' yaş · ' + (p.idType === 'TC' ? 'T.C.' : 'Pasaport') + ' ' + esc('•••' + p.idNo.slice(-4)) + '</small></div><span class="mu">›</span></div>').join('')
+    el.innerHTML = ps.length ? ps.map((p) => '<div class="row" data-act="open-person" data-id="' + esc(p.id) + '"><div class="grow"><b>' + esc(p.name + ' ' + p.surname) + '</b><small>' + personSub(p) + '</small></div><span class="mu">›</span></div>').join('')
       : '<div class="card mu">' + (Object.keys(S.people).length ? 'Eşleşen kişi yok.' : 'Henüz kişi yok. Yukarıdan ekleyin.') + '</div>';
+  }
+  function personSub(p) {
+    const a = Core.ageOf(p.birth), parts = [];
+    if (a != null) parts.push(a + ' yaş');
+    if (p.idNo) parts.push((p.idType === 'TC' ? 'T.C.' : 'Pasaport') + ' ' + esc('•••' + p.idNo.slice(-4)));
+    return parts.length ? parts.join(' · ') : 'Ek bilgi girilmedi';
   }
   function moveLine(m, showPerson) {
     const sign = m.type === 'in' ? '+' : '−', cls = m.type === 'in' ? 'grn' : m.type === 'waste' ? 'org' : '';
@@ -225,8 +266,8 @@
     const p = S.people[personId];
     const mv = S.moves.filter((m) => m.personId === p.id).slice().reverse();
     return '<button class="back" data-act="back-people">‹ Kişiler</button><div class="card"><div style="font-size:20px;font-weight:700">' + esc(p.name + ' ' + p.surname) + '</div>' +
-      '<div class="mu">' + esc(Core.fmtDate(p.birth)) + ' · ' + Core.ageOf(p.birth) + ' yaş</div><div class="mu">' + (p.idType === 'TC' ? 'T.C. Kimlik No' : 'Pasaport No') + ': ' + esc(p.idNo) + '</div></div>' +
-      '<button class="btn" data-act="start-out">📷 Kamerayla ürün çıkar</button><button class="btn sec sm" data-act="edit-person">Düzenle</button><button class="btn dng sm" data-act="del-person">Sil</button>' +
+      (p.birth ? '<div class="mu">' + esc(Core.fmtDate(p.birth)) + ' · ' + Core.ageOf(p.birth) + ' yaş</div>' : '') + (p.idNo ? '<div class="mu">' + (p.idType === 'TC' ? 'T.C. Kimlik No' : 'Pasaport No') + ': ' + esc(p.idNo) + '</div>' : '') + (!p.birth && !p.idNo ? '<div class="mu">Doğum tarihi ve kimlik bilgisi girilmedi. "Düzenle" ile ekleyebilirsiniz.</div>' : '') + '</div>' +
+      '<button class="btn" data-act="start-out">📷 Kamerayla ürün çıkar</button><button class="btn sec" data-act="manual-out">✍️ Barkodsuz / elle ürün seçip çıkar</button><button class="btn sec sm" data-act="edit-person">Düzenle</button><button class="btn dng sm" data-act="del-person">Sil</button>' +
       '<h3>Bu kişiye verilenler</h3>' + (mv.length ? mv.map((m) => moveLine(m, false)).join('') : '<div class="card mu">Henüz hareket yok.</div>');
   }
 
@@ -328,13 +369,22 @@
   }
   function setInfo(html, cls) { $('#sc-info').innerHTML = '<div class="info ' + (cls || '') + '">' + html + '</div>'; }
   function infoHtml() {
-    const l = ctx.last, p = S.products[l.barcode], tot = Core.stockOf(l.barcode);
-    const isIn = ctx.mode === 'in';
-    const extra = isIn ? [5, 10] : [5, 10];
-    return '<div class="nm">' + esc(l.name) + '</div>' + (isIn ? '<div class="mv">Lot ' + esc(l.lot || '—') + ' · SKT ' + Core.fmtDate(l.skt) + '</div>' : '') + '<div>' + (isIn ? '+' : '−') + l.qty + ' adet ' + (isIn ? 'eklendi' : (ctx.person.name + ' ' + ctx.person.surname + ' için düşüldü')) + ' · Toplam stok: <b class="' + (tot < 0 ? 'red' : '') + '">' + tot + '</b></div>' +
+    const l = ctx.last, tot = Core.stockOf(l.barcode), isIn = ctx.mode === 'in';
+    return '<div class="nm">' + esc(l.name) + '</div>' + (isIn ? '<div class="mv">Lot ' + esc(l.lot || '—') + ' · SKT ' + Core.fmtDate(l.skt) + '</div>' : '') +
+      '<div>Bu okutmada: <b>' + (isIn ? '+' : '−') + l.qty + ' adet</b> ' + (isIn ? 'eklendi' : '(' + esc(ctx.person.name + ' ' + ctx.person.surname) + ' için düşüldü)') + ' · Toplam stok: <b class="' + (tot < 0 ? 'red' : '') + '">' + tot + '</b></div>' +
       (l.deficit ? '<div class="red"><b>⚠ Stok yetersizdi, ' + l.deficit + ' adet eksiye düştü.</b></div>' : '') +
-      '<div class="mini">' + extra.map((n) => '<button data-act="sc-plus" data-n="' + n + '">' + (isIn ? '+' : '−') + n + '</button>').join('') + '<button data-act="sc-qty">Adet gir</button>' + (isIn ? '<button data-act="sc-batch">Lot/SKT değiştir</button>' : '') + '<button data-act="sc-undo">↩ Geri al</button></div>' +
-      '<div class="mv">Bu oturumda ' + ctx.count + ' işlem</div>';
+      '<div class="mv">Adedi değiştirmek için seçin (üstüne eklenmez, bu okutmanın adedi olur):</div>' +
+      '<div class="mini">' + [2, 5, 10].map((n) => '<button data-act="sc-set" data-n="' + n + '">' + n + ' adet</button>').join('') + '<button data-act="sc-qty">Adet gir</button>' + (isIn ? '<button data-act="sc-batch">Lot/SKT değiştir</button>' : '') + '<button data-act="sc-undo">↩ Geri al</button></div>' +
+      '<div class="mv">Bu oturumda ' + ctx.count + ' okutma</div>';
+  }
+  function setLast(n) {
+    if (!ctx || !ctx.last) return;
+    const la = Core.lastActive();
+    if (!la || la.id !== ctx.last.id) { toast('Bu işlem artık değiştirilemiyor', 'err'); return; }
+    try {
+      const r = Core.setLastQty(n); ctx.last = Object.assign({}, r.move, { deficit: r.deficit || 0 });
+      beep(r.deficit ? 330 : 880); setInfo(infoHtml(), r.deficit ? 'warn' : ctx.mode === 'in' ? '' : 'u');
+    } catch (e) { toast(e.message, 'err'); }
   }
   // SKT kendiliğinden gelmiyorsa parti ekranı açılır; doldurulmadan ekleme yapılmaz.
   function askBatch(p, cur) {
@@ -365,32 +415,84 @@
     beep(r.deficit ? 330 : 880);
     setInfo(infoHtml(), r.deficit ? 'warn' : ctx.mode === 'in' ? '' : 'u');
   }
+  // Ürün seçici: ad ile arar; barkodsuz ürün için yeni kayıt açılabilir.
+  function pickProduct(allowNew) {
+    return new Promise((resolve) => {
+      const o = overlay('<h2>Ürün seç</h2><input id="pk-q" placeholder="Ürün adı ara" autocomplete="off"><div id="pk-list" style="margin-top:8px"></div>' +
+        (allowNew ? '<button class="btn" id="pk-new">+ Yeni barkodsuz ürün oluştur</button>' : '') + '<button class="btn sec" id="pk-no">Vazgeç</button>', true, () => resolve(null));
+      const list = o.querySelector('#pk-list');
+      const draw = () => {
+        const q = o.querySelector('#pk-q').value.trim().toLocaleLowerCase('tr');
+        const ps = Object.values(S.products).filter((p) => !q || p.name.toLocaleLowerCase('tr').includes(q) || p.barcode.toLowerCase().includes(q)).sort((a, b) => trSort(a.name, b.name));
+        list.innerHTML = ps.length ? ps.map((p) => '<div class="row" data-pk="' + esc(p.barcode) + '"><div class="grow"><b>' + esc(p.name) + '</b><small>' + (p.manual ? 'Barkodsuz ürün' : esc(p.barcode)) + '</small></div><div class="qty" style="font-size:20px">' + Core.stockOf(p.barcode) + '</div></div>').join('')
+          : '<div class="mu">' + (Object.keys(S.products).length ? 'Eşleşen ürün yok.' : 'Henüz ürün yok.') + '</div>';
+      };
+      list.onclick = (e) => { const r = e.target.closest('[data-pk]'); if (r) { o.close(); resolve(S.products[r.dataset.pk]); } };
+      o.querySelector('#pk-q').oninput = draw; draw();
+      o.querySelector('#pk-no').onclick = () => { o.close(); resolve(null); };
+      const nb = o.querySelector('#pk-new');
+      if (nb) nb.onclick = async () => {
+        const v = await formModal({ title: 'Yeni barkodsuz ürün', intro: 'Barkodu olmayan ürün için ad yazın. Bu ürün listeden seçilerek eklenir/çıkarılır.', fields: [{ k: 'name', label: 'Ürün adı', value: o.querySelector('#pk-q').value.trim() }], ok: 'Oluştur',
+          validate: (v) => { if (!v.name.trim()) throw new Error('Ürün adı gerekli'); const d = Object.values(S.products).find((x) => x.name.toLocaleLowerCase('tr') === v.name.trim().toLocaleLowerCase('tr')); if (d) throw new Error('Bu isimde ürün var: ' + d.name + '. Listeden seçin.'); } });
+        if (!v) return;
+        try { const p = Core.createProduct(Core.newManualCode(), v.name, { manual: true }); o.close(); resolve(p); } catch (e) { toast(e.message, 'err'); }
+      };
+      setTimeout(() => o.querySelector('#pk-q').focus(), 50);
+    });
+  }
+  const adetField = (v) => ({ k: 'qty', label: 'Adet', type: 'number', inputmode: 'numeric', value: v || '1' });
+  const adetCheck = (v) => { if (!(Math.floor(Number(v.qty)) > 0)) throw new Error('Adet 1 veya daha büyük olmalı'); };
+  async function manualIn() {
+    const p = await pickProduct(true); if (!p) return;
+    const lotEl = $('#in-lot'), sktEl = $('#in-skt');
+    const v = await formModal({ title: 'Stok ekle: ' + p.name, intro: 'SKT girilmeden stok eklenemez.', ok: 'Ekle', fields: [adetField(), { k: 'lot', label: 'Seri / Lot no', value: lotEl ? lotEl.value.trim() : '' }, { k: 'skt', label: 'Son kullanma tarihi (SKT) *', type: 'date', value: sktEl ? sktEl.value : '' }],
+      validate: (v) => { adetCheck(v); if (!v.skt) throw new Error('SKT zorunlu, boş bırakılamaz'); if (v.skt < '2000-01-01') throw new Error('SKT geçersiz görünüyor, yılı kontrol edin'); } });
+    if (!v) { if (p.manual && !Core.lotsOf(p.barcode).length) toast('Ürün oluşturuldu, stok eklenmedi', 'warn'); render(); return; }
+    try { const r = Core.addIn(p.barcode, Number(v.qty), { lot: v.lot, skt: v.skt }); toast(r.move.qty + ' adet eklendi: ' + p.name); } catch (e) { toast(e.message, 'err'); }
+    render();
+  }
+  async function manualOut() {
+    const person = S.people[personId]; if (!person) return;
+    const p = await pickProduct(false); if (!p) return;
+    const v = await formModal({ title: 'Çıkar: ' + p.name, intro: person.name + ' ' + person.surname + ' için · mevcut stok ' + Core.stockOf(p.barcode), ok: 'Düş', fields: [adetField()], validate: adetCheck });
+    if (!v) return;
+    try {
+      const r = Core.out(p.barcode, Number(v.qty), person); toast(r.move.qty + ' adet düşüldü: ' + p.name, r.deficit ? 'warn' : '');
+      if (r.deficit) toast('Stok yetmedi, ' + r.deficit + ' adet eksiye düştü', 'warn');
+    } catch (e) { toast(e.message, 'err'); }
+    render();
+  }
   function startIn() {
     giris.lot = $('#in-lot').value.trim(); giris.skt = $('#in-skt').value || '';
     ctx = { mode: 'in', lot: giris.lot, skt: giris.skt || null, last: null, count: 0, batch: {} };
+    scLayer = Nav.push(() => closeScanner(true));
     Scanner.open('Stok girişi' + (giris.lot || giris.skt ? ' · ' + (giris.lot ? 'Lot ' + giris.lot : '') + (giris.skt ? ' SKT ' + Core.fmtDate(giris.skt) : '') : ''), scanHandler);
   }
   function startOut() {
     const p = S.people[personId];
     ctx = { mode: 'out', person: p, last: null, count: 0 };
+    scLayer = Nav.push(() => closeScanner(true));
     Scanner.open('Çıkış: ' + p.name + ' ' + p.surname, scanHandler);
   }
-  function closeScanner() { Scanner.close(); ctx = null; render(); }
+  let scLayer = null;
+  function closeScanner(fromBack) { Scanner.close(); ctx = null; if (!fromBack) Nav.drop(scLayer); scLayer = null; render(); }
 
   // ---------- Tıklamalar ----------
   const actions = {
     'stok-f': (d) => { stokFilter = d.f; render(); },
     prod: (d) => openProduct(d.b),
     'start-in': startIn,
+    'manual-in': manualIn,
+    'manual-out': manualOut,
     'start-out': startOut,
-    'sc-close': closeScanner,
+    'sc-close': () => closeScanner(false),
     'sc-torch': () => Scanner.torch(),
     'sc-manual': () => { const i = $('#sc-manual'), v = i.value.trim(); if (!v) return; i.value = ''; Scanner.feed(v); },
-    'sc-plus': (d) => { if (ctx && ctx.last) { try { applyQty(ctx.last.barcode, Number(d.n)); } catch (e) { toast(e.message, 'err'); } } },
+    'sc-set': (d) => setLast(Number(d.n)),
     'sc-qty': async () => {
       if (!ctx || !ctx.last) return;
-      const v = await formModal({ title: 'Kaç adet?', intro: ctx.last.name, fields: [{ k: 'n', label: 'Adet', type: 'number', inputmode: 'numeric', value: '10' }], ok: ctx.mode === 'in' ? 'Ekle' : 'Düş', validate: (v) => { if (!(Math.floor(Number(v.n)) > 0)) throw new Error('Adet 1 veya daha büyük olmalı'); } });
-      if (v) applyQty(ctx.last.barcode, Number(v.n));
+      const v = await formModal({ title: 'Bu okutmanın adedi', intro: ctx.last.name + ' · şu an ' + ctx.last.qty + ' adet. Yazdığınız sayı toplam adet olur, üstüne eklenmez.', fields: [{ k: 'n', label: 'Adet', type: 'number', inputmode: 'numeric', value: String(ctx.last.qty) }], ok: 'Adedi ayarla', validate: (v) => { if (!(Math.floor(Number(v.n)) > 0)) throw new Error('Adet 1 veya daha büyük olmalı'); } });
+      if (v) setLast(Number(v.n));
     },
     'sc-batch': async () => {
       if (!ctx || !ctx.last) return;
@@ -401,8 +503,7 @@
     'sc-undo': () => {
       try {
         const m = Core.undoLast(); beep(500); toast('Geri alındı: ' + m.name + ' ' + (m.type === 'in' ? '−' : '+') + m.qty);
-        const la = Core.lastActive(); if (ctx) ctx.last = la && ((ctx.mode === 'in' && la.type === 'in') || (ctx.mode === 'out' && la.type === 'out')) ? Object.assign({}, la, { deficit: 0 }) : null;
-        if (ctx && ctx.last) setInfo(infoHtml(), ''); else $('#sc-info').innerHTML = '';
+        if (ctx) { ctx.last = null; $('#sc-info').innerHTML = '<div class="info u">↩ Geri alındı: ' + esc(m.name) + '</div>'; }
       } catch (e) { toast(e.message, 'err'); }
     },
     undo: async () => {
@@ -413,10 +514,10 @@
     'add-person': async () => {
       const v = await formModal({ title: 'Yeni kişi', fields: personFields(), ok: 'Kaydet', validate: validatePerson });
       if (!v) return;
-      try { const p = Core.addPerson(v); personId = p.id; toast('Kişi kaydedildi'); render(); } catch (e) { toast(e.message, 'err'); }
+      try { const p = Core.addPerson(v); toast('Kişi kaydedildi'); enterPerson(p.id); } catch (e) { toast(e.message, 'err'); }
     },
-    'open-person': (d) => { personId = d.id; render(); },
-    'back-people': () => { personId = null; render(); },
+    'open-person': (d) => enterPerson(d.id),
+    'back-people': leavePerson,
     'edit-person': async () => {
       const p = S.people[personId];
       const v = await formModal({ title: 'Kişiyi düzenle', fields: personFields(p), ok: 'Kaydet', validate: validatePerson });
@@ -425,7 +526,7 @@
     },
     'del-person': async () => {
       const p = S.people[personId];
-      if (await confirmBox('Kişi silinsin mi?', p.name + ' ' + p.surname + ' silinecek. Hareket geçmişindeki kayıtları ad olarak kalır.', 'Sil', true)) { Core.deletePerson(personId); personId = null; toast('Silindi'); render(); }
+      if (await confirmBox('Kişi silinsin mi?', p.name + ' ' + p.surname + ' silinecek. Hareket geçmişindeki kayıtları ad olarak kalır.', 'Sil', true)) { Core.deletePerson(personId); toast('Silindi'); leavePerson(); }
     },
     'h-f': (d) => { hFilter = d.f; hLimit = 100; render(); },
     'h-more': () => { hLimit += 200; render(); },
@@ -439,14 +540,12 @@
   };
   function validatePerson(v) {
     if (!v.name.trim() || !v.surname.trim()) throw new Error('Ad ve soyad gerekli');
-    if (!v.birth) throw new Error('Doğum tarihi gerekli');
-    if (!v.idNo.trim()) throw new Error('Kimlik veya pasaport numarası gerekli');
-    if (v.idType === 'TC' && !/^\d{11}$/.test(v.idNo.replace(/\s+/g, ''))) throw new Error('T.C. kimlik numarası 11 haneli rakam olmalı');
+    if (v.idNo.trim() && v.idType === 'TC' && !/^\d{11}$/.test(v.idNo.replace(/\s+/g, ''))) throw new Error('T.C. kimlik numarası 11 haneli rakam olmalı');
   }
 
   document.addEventListener('click', (e) => {
     const t = e.target.closest('[data-act],[data-tab],[data-tab-go]'); if (!t) return;
-    if (t.dataset.tab || t.dataset.tabGo) { tab = t.dataset.tab || t.dataset.tabGo; if (tab !== 'kisi') personId = null; render(); $('#view').scrollTop = 0; return; }
+    if (t.dataset.tab || t.dataset.tabGo) { goTab(t.dataset.tab || t.dataset.tabGo); $('#view').scrollTop = 0; return; }
     const f = actions[t.dataset.act]; if (f) f(t.dataset, e);
   });
   document.addEventListener('input', (e) => {

@@ -1,7 +1,7 @@
 'use strict';
 // Çevrimdışı çalışma: uygulama dosyalarını telefona önbelleğe alır.
 // Önce önbellekten açar (hızlı, internetsiz), internet varsa arkada yeni sürümü indirir.
-const CACHE = 'stoktakip-v2';
+const CACHE = 'stoktakip-v3';
 const FILES = ['./', 'index.html', 'core.js', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
