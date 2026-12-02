@@ -1,0 +1,458 @@
+'use strict';
+(function () {
+  const S = Core.S;
+  const $ = (s) => document.querySelector(s);
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const trSort = (a, b) => a.localeCompare(b, 'tr');
+  const STORES = ['products', 'lots', 'people', 'moves', 'meta'];
+  let db;
+
+  // ---------- Veritabanı (telefonda, internetsiz) ----------
+  function openDB() {
+    return new Promise((res, rej) => {
+      const r = indexedDB.open('stoktakip', 1);
+      r.onupgradeneeded = () => {
+        const d = r.result;
+        d.createObjectStore('products', { keyPath: 'barcode' });
+        d.createObjectStore('lots', { keyPath: 'id' });
+        d.createObjectStore('people', { keyPath: 'id' });
+        d.createObjectStore('moves', { keyPath: 'id' });
+        d.createObjectStore('meta', { keyPath: 'k' });
+      };
+      r.onsuccess = () => res(r.result);
+      r.onerror = () => rej(r.error);
+    });
+  }
+  const readAll = (n) => new Promise((res, rej) => { const q = db.transaction(n).objectStore(n).getAll(); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  async function loadAll() {
+    (await readAll('products')).forEach((p) => (S.products[p.barcode] = p));
+    (await readAll('lots')).forEach((l) => (S.lots[l.id] = l));
+    (await readAll('people')).forEach((p) => (S.people[p.id] = p));
+    S.moves = (await readAll('moves')).sort((a, b) => a.ts - b.ts);
+    (await readAll('meta')).forEach((r) => (S.meta[r.k] = r.v));
+  }
+  Core.setCommit((ch) => {
+    try {
+      const t = db.transaction(STORES, 'readwrite');
+      if (ch.replaceAll) STORES.forEach((n) => t.objectStore(n).clear());
+      STORES.forEach((n) => (ch[n] || []).forEach((o) => t.objectStore(n).put(o)));
+      if (ch.deleted) Object.keys(ch.deleted).forEach((n) => ch.deleted[n].forEach((k) => t.objectStore(n).delete(k)));
+      t.onerror = t.onabort = () => { toast('Kayıt hatası! Sayfa yenileniyor.', 'err'); setTimeout(() => location.reload(), 1800); };
+    } catch (e) { toast('Kayıt hatası: ' + e.message, 'err'); }
+  });
+
+  // ---------- Küçük yardımcılar ----------
+  function toast(msg, kind) {
+    const d = document.createElement('div'); d.textContent = msg; if (kind) d.className = kind;
+    $('#toast').appendChild(d); setTimeout(() => d.remove(), kind === 'err' ? 4500 : 2200);
+  }
+  let audioCtx;
+  function beep(freq) {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = freq || 880; g.gain.value = 0.15; o.connect(g); g.connect(audioCtx.destination);
+      o.start(); o.stop(audioCtx.currentTime + 0.12);
+    } catch (e) { /* ses yoksa sessiz geç */ }
+    if (navigator.vibrate) navigator.vibrate(60);
+  }
+  function overlay(html, top) {
+    const o = document.createElement('div'); o.className = 'ov' + (top ? ' top' : '');
+    o.innerHTML = '<div class="sheet">' + html + '</div>';
+    $('#modals').appendChild(o); return o;
+  }
+  // Form penceresi: değerleri verir, vazgeçilirse null
+  function formModal(cfg) {
+    return new Promise((resolve) => {
+      const f = cfg.fields.map((x) => {
+        const id = 'f_' + x.k; let inp;
+        if (x.type === 'select') inp = '<select id="' + id + '">' + x.options.map((o) => '<option value="' + esc(o.v) + '"' + (o.v === x.value ? ' selected' : '') + '>' + esc(o.t) + '</option>').join('') + '</select>';
+        else inp = '<input id="' + id + '" type="' + (x.type || 'text') + '" value="' + esc(x.value || '') + '"' + (x.inputmode ? ' inputmode="' + x.inputmode + '"' : '') + (x.max ? ' max="' + x.max + '"' : '') + ' autocomplete="off">';
+        return '<label for="' + id + '">' + esc(x.label) + '</label>' + inp;
+      }).join('');
+      const o = overlay('<h2>' + esc(cfg.title) + '</h2>' + (cfg.intro ? '<div class="mu">' + esc(cfg.intro) + '</div>' : '') + f +
+        '<div class="err-t" id="f_err"></div><button class="btn" id="f_ok">' + esc(cfg.ok || 'Tamam') + '</button><button class="btn sec" id="f_no">Vazgeç</button>', true);
+      const first = o.querySelector('input,select'); if (first) setTimeout(() => first.focus(), 50);
+      const done = (v) => { o.remove(); resolve(v); };
+      o.querySelector('#f_no').onclick = () => done(null);
+      const submit = () => {
+        const v = {}; cfg.fields.forEach((x) => (v[x.k] = o.querySelector('#f_' + x.k).value));
+        try { if (cfg.validate) cfg.validate(v); } catch (e) { o.querySelector('#f_err').textContent = e.message; return; }
+        done(v);
+      };
+      o.querySelector('#f_ok').onclick = submit;
+      o.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
+    });
+  }
+  function confirmBox(title, text, ok, danger) {
+    return new Promise((resolve) => {
+      const o = overlay('<h2>' + esc(title) + '</h2><div>' + esc(text) + '</div><button class="btn' + (danger ? ' dng' : '') + '" id="c_ok">' + esc(ok || 'Evet') + '</button><button class="btn sec" id="c_no">Vazgeç</button>', true);
+      o.querySelector('#c_ok').onclick = () => { o.remove(); resolve(true); };
+      o.querySelector('#c_no').onclick = () => { o.remove(); resolve(false); };
+    });
+  }
+  const fmtDT = (ts) => Core.fmtTs(ts);
+  const sktText = (skt) => (skt ? Core.fmtDate(skt) : 'SKT yok');
+
+  // ---------- Durum ----------
+  let tab = 'stok', personId = null, stokFilter = 'all', stokQ = '', kisiQ = '', hFilter = 'all', hLimit = 100;
+  const TITLES = { stok: 'Genel Stok', giris: 'Stok Girişi', kisi: 'Kişiler', hareket: 'Hareket Geçmişi', yedek: 'Yedek ve Ayarlar' };
+
+  function render() {
+    document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('on', b.dataset.tab === tab));
+    const v = $('#view');
+    $('#ttl').textContent = tab === 'kisi' && personId && S.people[personId] ? 'Kişi' : TITLES[tab];
+    if (tab === 'stok') { v.innerHTML = viewStok(); updateStokList(); }
+    else if (tab === 'giris') v.innerHTML = viewGiris();
+    else if (tab === 'kisi') { v.innerHTML = personId && S.people[personId] ? viewPerson() : viewKisi(); if (!(personId && S.people[personId])) updateKisiList(); }
+    else if (tab === 'hareket') v.innerHTML = viewHareket();
+    else v.innerHTML = viewYedek();
+    $('[data-act="undo"]').style.display = Core.lastActive() ? '' : 'none';
+  }
+  const backupBanner = () => Core.dueBackup() ? '<div class="banner">⏰ <b>Yedek zamanı.</b> Son yedekten bu yana ' + Core.setting('remindDays') + ' günden fazla geçti.<div><button class="btn sm" data-tab-go="yedek" style="margin-top:8px">Yedek al</button></div></div>' : '';
+
+  // ---------- Genel stok ----------
+  function stokRows() {
+    const soonDays = Core.setting('soonDays');
+    return Object.values(S.products).map((p) => ({ p, tot: Core.stockOf(p.barcode), ex: Core.expiryInfo(p.barcode, soonDays) }));
+  }
+  function viewStok() {
+    const rows = stokRows();
+    const neg = rows.filter((r) => r.tot < 0).length, soon = rows.reduce((a, r) => a + r.ex.soon, 0), exp = rows.reduce((a, r) => a + r.ex.expired, 0);
+    return backupBanner() +
+      '<div class="stats"><div><b>' + rows.length + '</b><span>ürün çeşidi</span></div><div><b class="' + (neg ? 'red' : '') + '">' + neg + '</b><span>eksi stok</span></div><div><b class="' + (soon + exp ? 'org' : '') + '">' + (soon + exp) + '</b><span>SKT sorunlu adet</span></div></div>' +
+      '<input id="stok-q" placeholder="Ürün adı veya barkod ara" value="' + esc(stokQ) + '">' +
+      '<div class="chips">' + [['all', 'Tümü'], ['neg', 'Eksi stok'], ['exp', 'SKT yaklaşan/geçen']].map((c) => '<button class="chip' + (stokFilter === c[0] ? ' on' : '') + '" data-act="stok-f" data-f="' + c[0] + '">' + c[1] + '</button>').join('') + '</div>' +
+      '<div id="stok-list"></div>';
+  }
+  function updateStokList() {
+    const el = $('#stok-list'); if (!el) return;
+    const q = stokQ.trim().toLocaleLowerCase('tr');
+    let rows = stokRows().filter((r) => !q || r.p.name.toLocaleLowerCase('tr').includes(q) || r.p.barcode.toLowerCase().includes(q));
+    if (stokFilter === 'neg') rows = rows.filter((r) => r.tot < 0);
+    if (stokFilter === 'exp') rows = rows.filter((r) => r.ex.soon + r.ex.expired > 0);
+    rows.sort((a, b) => (a.tot < 0 !== b.tot < 0 ? (a.tot < 0 ? -1 : 1) : trSort(a.p.name, b.p.name)));
+    if (!rows.length) { el.innerHTML = '<div class="card mu">' + (Object.keys(S.products).length ? 'Eşleşen ürün yok.' : 'Henüz ürün yok. "Giriş" sekmesinden barkod okutarak başlayın.') + '</div>'; return; }
+    el.innerHTML = rows.map((r) => {
+      let b = '';
+      if (r.ex.expired) b += '<span class="badge br">⛔ ' + r.ex.expired + ' adedin SKT\'si geçti</span>';
+      if (r.ex.soon) b += '<span class="badge bo">⏳ ' + r.ex.soon + ' adedin SKT\'si yaklaşıyor</span>';
+      if (r.tot < 0) b += '<span class="badge br">Eksi stok</span>';
+      return '<div class="row' + (r.tot < 0 ? ' neg' : '') + '" data-act="prod" data-b="' + esc(r.p.barcode) + '"><div class="grow"><b>' + esc(r.p.name) + '</b><small>' + esc(r.p.barcode) + '</small><div>' + b + '</div></div><div class="qty' + (r.tot < 0 ? ' red' : '') + '">' + r.tot + '</div></div>';
+    }).join('');
+  }
+  function lotTable(code) {
+    const ls = Core.lotsOf(code).filter((l) => l.qty !== 0).sort((a, b) => (a.skt || '9999').localeCompare(b.skt || '9999'));
+    if (!ls.length) return '<div class="mu">Partisi olan stok yok.</div>';
+    const t = Core.todayISO(), lim = Core.addDays(t, Core.setting('soonDays'));
+    return '<table><tr><th>Lot</th><th>SKT</th><th>Adet</th></tr>' + ls.map((l) => {
+      const cls = l.id === Core.negId(code) ? 'red' : l.skt && l.skt < t ? 'red' : l.skt && l.skt <= lim ? 'org' : '';
+      return '<tr class="' + cls + '"><td>' + (l.id === Core.negId(code) ? 'Eksik (açık bakiye)' : esc(l.lot || '—')) + '</td><td>' + (l.skt ? Core.fmtDate(l.skt) + (l.skt < t ? ' (geçti)' : '') : '—') + '</td><td><b>' + l.qty + '</b></td></tr>';
+    }).join('') + '</table>';
+  }
+  function openProduct(code) {
+    const p = S.products[code]; if (!p) return;
+    const tot = Core.stockOf(code);
+    const o = overlay('<h2>' + esc(p.name) + '</h2><div class="mu">' + esc(code) + '</div><div style="margin:8px 0;font-size:20px">Toplam: <b class="' + (tot < 0 ? 'red' : '') + '">' + tot + '</b></div>' + lotTable(code) +
+      '<button class="btn" id="p_w">Elle düş (kırıldı / zayi)</button><button class="btn sec" id="p_r">Adı düzenle</button><button class="btn sec" id="p_c">Kapat</button>');
+    o.onclick = (e) => { if (e.target === o) o.remove(); };
+    o.querySelector('#p_c').onclick = () => o.remove();
+    o.querySelector('#p_r').onclick = async () => {
+      const v = await formModal({ title: 'Ürün adı', fields: [{ k: 'name', label: 'Ürün adı', value: p.name }], ok: 'Kaydet', validate: (v) => { if (!v.name.trim()) throw new Error('Ad boş olamaz'); } });
+      if (v) { Core.renameProduct(code, v.name); o.remove(); render(); toast('Ad güncellendi'); }
+    };
+    o.querySelector('#p_w').onclick = async () => {
+      const lots = Core.lotsOf(code).filter((l) => l.qty > 0 && l.id !== Core.negId(code)).sort((a, b) => (a.skt || '9999').localeCompare(b.skt || '9999'));
+      const v = await formModal({
+        title: 'Elle düş: ' + p.name, intro: 'Hareket geçmişinde "Elle düşüldü" olarak görünür.',
+        fields: [
+          { k: 'qty', label: 'Adet', type: 'number', inputmode: 'numeric', value: '1' },
+          { k: 'reason', label: 'Neden', type: 'select', value: 'Kırıldı', options: ['Kırıldı', 'Zayi oldu', 'SKT geçti', 'Sayım farkı', 'Diğer'].map((x) => ({ v: x, t: x })) },
+          { k: 'lotId', label: 'Hangi partiden', type: 'select', value: '', options: [{ v: '', t: 'Otomatik (SKT\'si yakın olandan)' }].concat(lots.map((l) => ({ v: l.id, t: 'Lot ' + (l.lot || '—') + ' · ' + sktText(l.skt) + ' · ' + l.qty + ' adet' }))) },
+          { k: 'note', label: 'Not (isteğe bağlı)', value: '' },
+        ], ok: 'Düş',
+        validate: (v) => { const q = Math.floor(Number(v.qty)); if (!(q > 0)) throw new Error('Adet 1 veya daha büyük olmalı'); },
+      });
+      if (!v) return;
+      try {
+        const r = Core.waste(code, Number(v.qty), { reason: v.reason, note: v.note, lotId: v.lotId || undefined });
+        o.remove(); render(); toast(r.move.qty + ' adet düşüldü (' + v.reason + ')', r.deficit ? 'warn' : '');
+        if (r.deficit) toast('Stok yetmedi, ' + r.deficit + ' adet eksiye düştü', 'warn');
+      } catch (e) { toast(e.message, 'err'); }
+    };
+  }
+
+  // ---------- Giriş ----------
+  function viewGiris() {
+    return backupBanner() + '<div class="card"><b>Bu seferki ürünlerin parti bilgisi</b><div class="mu">Boş bırakabilirsiniz. Girerseniz kamerayla okuttuğunuz her ürün bu lot ve SKT ile kaydedilir.</div>' +
+      '<label for="in-lot">Seri / Lot no</label><input id="in-lot" autocomplete="off" value="' + esc(giris.lot) + '">' +
+      '<label for="in-skt">Son kullanma tarihi (SKT)</label><input id="in-skt" type="date" value="' + esc(giris.skt) + '"></div>' +
+      '<button class="btn" data-act="start-in">📷 Kamerayı aç, okutarak stok ekle</button>' +
+      '<div class="mu" style="margin:6px 2px">Her okutma +1 adet ekler. Aynı ürünü art arda saymak için kodu kameradan bir an uzaklaştırıp tekrar gösterin. Çok adet için okutma sonrası çıkan +5, +10 veya "Adet" düğmesini kullanın.</div>';
+  }
+  const giris = { lot: '', skt: '' };
+
+  // ---------- Kişiler ----------
+  const ID_OPTS = [{ v: 'TC', t: 'T.C. Kimlik No' }, { v: 'Pasaport', t: 'Pasaport No' }];
+  function personFields(p) {
+    p = p || {};
+    return [
+      { k: 'name', label: 'Ad', value: p.name }, { k: 'surname', label: 'Soyad', value: p.surname },
+      { k: 'birth', label: 'Doğum tarihi', type: 'date', value: p.birth, max: Core.todayISO() },
+      { k: 'idType', label: 'Belge türü', type: 'select', value: p.idType || 'TC', options: ID_OPTS },
+      { k: 'idNo', label: 'Kimlik / pasaport numarası', value: p.idNo },
+    ];
+  }
+  function viewKisi() {
+    return '<button class="btn" data-act="add-person">+ Yeni kişi ekle</button><input id="kisi-q" placeholder="Ad, soyad veya numara ara" value="' + esc(kisiQ) + '" style="margin-top:4px"><div id="kisi-list" style="margin-top:10px"></div>';
+  }
+  function updateKisiList() {
+    const el = $('#kisi-list'); if (!el) return;
+    const q = kisiQ.trim().toLocaleLowerCase('tr');
+    const ps = Object.values(S.people).filter((p) => !q || (p.name + ' ' + p.surname + ' ' + p.idNo).toLocaleLowerCase('tr').includes(q)).sort((a, b) => trSort(a.name + a.surname, b.name + b.surname));
+    el.innerHTML = ps.length ? ps.map((p) => '<div class="row" data-act="open-person" data-id="' + esc(p.id) + '"><div class="grow"><b>' + esc(p.name + ' ' + p.surname) + '</b><small>' + Core.ageOf(p.birth) + ' yaş · ' + (p.idType === 'TC' ? 'T.C.' : 'Pasaport') + ' ' + esc('•••' + p.idNo.slice(-4)) + '</small></div><span class="mu">›</span></div>').join('')
+      : '<div class="card mu">' + (Object.keys(S.people).length ? 'Eşleşen kişi yok.' : 'Henüz kişi yok. Yukarıdan ekleyin.') + '</div>';
+  }
+  function moveLine(m, showPerson) {
+    const sign = m.type === 'in' ? '+' : '−', cls = m.type === 'in' ? 'grn' : m.type === 'waste' ? 'org' : '';
+    let sub = Core.TYPE_TR[m.type];
+    if (m.type === 'waste') sub += ' · ' + esc(m.reason || '') + (m.note ? ' · ' + esc(m.note) : '');
+    if (showPerson && m.personName) sub += ' · ' + esc(m.personName);
+    if (m.type === 'in' && (m.lot || m.skt)) sub += ' · Lot ' + esc(m.lot || '—') + ' · ' + sktText(m.skt);
+    return '<div class="row' + (m.undone ? ' struck' : '') + '"><div class="grow"><b>' + esc(m.name) + '</b><div class="mv">' + sub + (m.undone ? ' · GERİ ALINDI' : '') + '</div><div class="mv">' + fmtDT(m.ts) + '</div></div><div class="qty ' + cls + '" style="font-size:20px">' + sign + m.qty + '</div></div>';
+  }
+  function viewPerson() {
+    const p = S.people[personId];
+    const mv = S.moves.filter((m) => m.personId === p.id).slice().reverse();
+    return '<button class="back" data-act="back-people">‹ Kişiler</button><div class="card"><div style="font-size:20px;font-weight:700">' + esc(p.name + ' ' + p.surname) + '</div>' +
+      '<div class="mu">' + esc(Core.fmtDate(p.birth)) + ' · ' + Core.ageOf(p.birth) + ' yaş</div><div class="mu">' + (p.idType === 'TC' ? 'T.C. Kimlik No' : 'Pasaport No') + ': ' + esc(p.idNo) + '</div></div>' +
+      '<button class="btn" data-act="start-out">📷 Kamerayla ürün çıkar</button><button class="btn sec sm" data-act="edit-person">Düzenle</button><button class="btn dng sm" data-act="del-person">Sil</button>' +
+      '<h3>Bu kişiye verilenler</h3>' + (mv.length ? mv.map((m) => moveLine(m, false)).join('') : '<div class="card mu">Henüz hareket yok.</div>');
+  }
+
+  // ---------- Hareketler ----------
+  function viewHareket() {
+    let mv = S.moves.slice().reverse();
+    if (hFilter !== 'all') mv = mv.filter((m) => m.type === hFilter);
+    const shown = mv.slice(0, hLimit);
+    return '<div class="chips">' + [['all', 'Hepsi'], ['in', 'Giriş'], ['out', 'Çıkış'], ['waste', 'Elle düşülen']].map((c) => '<button class="chip' + (hFilter === c[0] ? ' on' : '') + '" data-act="h-f" data-f="' + c[0] + '">' + c[1] + '</button>').join('') + '</div>' +
+      (shown.length ? shown.map((m) => moveLine(m, true)).join('') : '<div class="card mu">Hareket yok.</div>') +
+      (mv.length > hLimit ? '<button class="btn sec" data-act="h-more">Daha fazla göster</button>' : '');
+  }
+
+  // ---------- Yedek / Ayarlar ----------
+  function viewYedek() {
+    const last = S.meta.lastBackup;
+    return '<div class="card"><b>Son yedek:</b> ' + (last ? fmtDT(last) : '<span class="red">Hiç alınmadı</span>') +
+      '<div class="mu">Veriler yalnızca bu telefonda durur. Telefon bozulur ya da Chrome verileri silinirse yedeksiz geri gelmez.</div></div>' +
+      '<button class="btn" data-act="share-backup">✉️ Yedeği Gmail / WhatsApp ile gönder</button>' +
+      '<div class="mu" style="margin:-2px 2px 8px">Açılan listeden Gmail\'i seçin, kendi adresinizi yazıp gönderin. Mail kendiliğinden gitmez, siz "gönder"e basarsınız.</div>' +
+      '<button class="btn sec" data-act="dl-backup">Yedeği telefona indir (.json)</button>' +
+      '<button class="btn sec" data-act="dl-csv" data-w="stock">Excel için: Güncel stok (.csv)</button>' +
+      '<button class="btn sec" data-act="dl-csv" data-w="moves">Excel için: Hareketler (.csv)</button>' +
+      '<button class="btn sec" data-act="dl-csv" data-w="people">Excel için: Kişiler (.csv)</button>' +
+      '<button class="btn dng" data-act="restore">Yedekten geri yükle</button><input id="restore-file" type="file" accept=".json,application/json,text/plain" hidden>' +
+      '<div class="card" style="margin-top:12px"><b>Ayarlar</b><label for="set-remind">Kaç günde bir yedek hatırlatılsın</label><input id="set-remind" type="number" inputmode="numeric" min="1" value="' + Core.setting('remindDays') + '">' +
+      '<label for="set-soon">SKT kaç gün kala "yaklaşıyor" sayılsın</label><input id="set-soon" type="number" inputmode="numeric" min="1" value="' + Core.setting('soonDays') + '"></div>';
+  }
+  function download(name, text, type) {
+    const a = document.createElement('a'); const url = URL.createObjectURL(new Blob([text], { type }));
+    a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+  async function shareBackup() {
+    const json = JSON.stringify(Core.exportAll()), name = 'stok-yedek-' + Core.todayISO() + '.json';
+    let f = new File([json], name, { type: 'application/json' });
+    if (!(navigator.canShare && navigator.canShare({ files: [f] }))) f = new File([json], name, { type: 'text/plain' });
+    if (navigator.canShare && navigator.canShare({ files: [f] })) {
+      try {
+        await navigator.share({ files: [f], title: 'Stok yedeği ' + Core.todayISO(), text: 'Stok Takip yedeği, ' + Core.todayISO() });
+        Core.setMeta('lastBackup', Date.now()); toast('Yedek paylaşıldı'); render(); return;
+      } catch (e) { if (e.name === 'AbortError') return; }
+    }
+    download(name, json, 'application/json'); Core.setMeta('lastBackup', Date.now()); toast('Paylaşım açılamadı, yedek telefona indirildi', 'warn'); render();
+  }
+
+  // ---------- Kamera okuyucu ----------
+  const Scanner = (function () {
+    let stream, det, timer, busy = false, lastCode = '', lastAt = 0, handler = null, track = null;
+    const video = $('#sc-video');
+    const msg = (t) => { const m = $('#sc-msg'); m.hidden = !t; m.textContent = t || ''; };
+    async function open(title, onCode) {
+      handler = onCode; $('#sc').hidden = false; $('#sc-title').textContent = title; $('#sc-info').innerHTML = ''; msg('');
+      $('#sc-manual').value = ''; $('#sc-torch').hidden = true; lastCode = ''; lastAt = 0;
+      if (!window.isSecureContext) return msg('Kamera için güvenli (https) bağlantı gerekiyor. Alttan barkodu elle yazabilirsiniz.');
+      if (!('BarcodeDetector' in window)) return msg('Bu Chrome sürümü barkod okumayı desteklemiyor. Alttan barkodu elle yazabilirsiniz.');
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+      } catch (e) {
+        return msg(e.name === 'NotAllowedError' ? 'Kamera izni verilmedi. Chrome adres çubuğundaki ayarlardan kamerayı "İzin ver" yapın.' : 'Kamera açılamadı: ' + e.name);
+      }
+      video.srcObject = stream; await video.play().catch(() => {});
+      track = stream.getVideoTracks()[0];
+      try { if (track.getCapabilities && track.getCapabilities().torch) $('#sc-torch').hidden = false; } catch (e) { /* fener yok */ }
+      let formats = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'code_93', 'itf', 'codabar', 'qr_code', 'data_matrix', 'pdf417', 'aztec'];
+      try { const sup = await BarcodeDetector.getSupportedFormats(); formats = formats.filter((f) => sup.includes(f)); } catch (e) { /* hepsini dene */ }
+      det = new BarcodeDetector({ formats });
+      timer = setInterval(tick, 180);
+    }
+    async function tick() {
+      if (busy || video.readyState < 2) return;
+      try {
+        const r = await det.detect(video); if (!r.length) return;
+        const v = String(r[0].rawValue || '').trim(); if (!v) return;
+        const now = Date.now();
+        if (v === lastCode && now - lastAt < 2000) { lastAt = now; return; }
+        lastCode = v; lastAt = now; await feed(v);
+      } catch (e) { /* bir kare okunamadı, devam */ }
+    }
+    async function feed(v) {
+      if (busy) return; busy = true;
+      try { await handler(v); } catch (e) { toast(e.message, 'err'); }
+      busy = false; lastAt = Date.now();
+    }
+    function close() {
+      clearInterval(timer); timer = null;
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      stream = null; track = null; video.srcObject = null; $('#sc').hidden = true; handler = null;
+    }
+    async function torch() { try { const on = !torch.on; await track.applyConstraints({ advanced: [{ torch: on }] }); torch.on = on; } catch (e) { toast('Fener açılamadı', 'err'); } }
+    return { open, close, feed, torch, isOpen: () => !$('#sc').hidden };
+  })();
+
+  let ctx = null;
+  async function resolveProduct(code) {
+    let p = S.products[code]; if (p) return p;
+    const v = await formModal({ title: 'Yeni ürün', intro: 'Bu barkod ilk kez okutuldu: ' + code, fields: [{ k: 'name', label: 'Ürün adı', value: '' }], ok: 'Kaydet', validate: (v) => { if (!v.name.trim()) throw new Error('Ürün adı gerekli'); } });
+    if (!v) return null;
+    return Core.createProduct(code, v.name);
+  }
+  function setInfo(html, cls) { $('#sc-info').innerHTML = '<div class="info ' + (cls || '') + '">' + html + '</div>'; }
+  function infoHtml() {
+    const l = ctx.last, p = S.products[l.barcode], tot = Core.stockOf(l.barcode);
+    const isIn = ctx.mode === 'in';
+    const extra = isIn ? [5, 10] : [5, 10];
+    return '<div class="nm">' + esc(l.name) + '</div><div>' + (isIn ? '+' : '−') + l.qty + ' adet ' + (isIn ? 'eklendi' : (ctx.person.name + ' ' + ctx.person.surname + ' için düşüldü')) + ' · Toplam stok: <b class="' + (tot < 0 ? 'red' : '') + '">' + tot + '</b></div>' +
+      (l.deficit ? '<div class="red"><b>⚠ Stok yetersizdi, ' + l.deficit + ' adet eksiye düştü.</b></div>' : '') +
+      '<div class="mini">' + extra.map((n) => '<button data-act="sc-plus" data-n="' + n + '">' + (isIn ? '+' : '−') + n + '</button>').join('') + '<button data-act="sc-qty">Adet gir</button><button data-act="sc-undo">↩ Geri al</button></div>' +
+      '<div class="mv">Bu oturumda ' + ctx.count + ' işlem</div>';
+  }
+  async function scanHandler(code) {
+    const p = await resolveProduct(code); if (!p) return;
+    applyQty(p.barcode, 1);
+  }
+  function applyQty(barcode, n) {
+    let r;
+    if (ctx.mode === 'in') r = Core.addIn(barcode, n, { lot: ctx.lot, skt: ctx.skt });
+    else r = Core.out(barcode, n, ctx.person);
+    ctx.last = Object.assign({}, r.move, { deficit: r.deficit || 0 }); ctx.count++;
+    beep(r.deficit ? 330 : 880);
+    setInfo(infoHtml(), r.deficit ? 'warn' : ctx.mode === 'in' ? '' : 'u');
+  }
+  function startIn() {
+    giris.lot = $('#in-lot').value.trim(); giris.skt = $('#in-skt').value || '';
+    ctx = { mode: 'in', lot: giris.lot, skt: giris.skt || null, last: null, count: 0 };
+    Scanner.open('Stok girişi' + (giris.lot || giris.skt ? ' · ' + (giris.lot ? 'Lot ' + giris.lot : '') + (giris.skt ? ' SKT ' + Core.fmtDate(giris.skt) : '') : ''), scanHandler);
+  }
+  function startOut() {
+    const p = S.people[personId];
+    ctx = { mode: 'out', person: p, last: null, count: 0 };
+    Scanner.open('Çıkış: ' + p.name + ' ' + p.surname, scanHandler);
+  }
+  function closeScanner() { Scanner.close(); ctx = null; render(); }
+
+  // ---------- Tıklamalar ----------
+  const actions = {
+    'stok-f': (d) => { stokFilter = d.f; render(); },
+    prod: (d) => openProduct(d.b),
+    'start-in': startIn,
+    'start-out': startOut,
+    'sc-close': closeScanner,
+    'sc-torch': () => Scanner.torch(),
+    'sc-manual': () => { const i = $('#sc-manual'), v = i.value.trim(); if (!v) return; i.value = ''; Scanner.feed(v); },
+    'sc-plus': (d) => { if (ctx && ctx.last) { try { applyQty(ctx.last.barcode, Number(d.n)); } catch (e) { toast(e.message, 'err'); } } },
+    'sc-qty': async () => {
+      if (!ctx || !ctx.last) return;
+      const v = await formModal({ title: 'Kaç adet?', intro: ctx.last.name, fields: [{ k: 'n', label: 'Adet', type: 'number', inputmode: 'numeric', value: '10' }], ok: ctx.mode === 'in' ? 'Ekle' : 'Düş', validate: (v) => { if (!(Math.floor(Number(v.n)) > 0)) throw new Error('Adet 1 veya daha büyük olmalı'); } });
+      if (v) applyQty(ctx.last.barcode, Number(v.n));
+    },
+    'sc-undo': () => {
+      try {
+        const m = Core.undoLast(); beep(500); toast('Geri alındı: ' + m.name + ' ' + (m.type === 'in' ? '−' : '+') + m.qty);
+        const la = Core.lastActive(); if (ctx) ctx.last = la && ((ctx.mode === 'in' && la.type === 'in') || (ctx.mode === 'out' && la.type === 'out')) ? Object.assign({}, la, { deficit: 0 }) : null;
+        if (ctx && ctx.last) setInfo(infoHtml(), ''); else $('#sc-info').innerHTML = '';
+      } catch (e) { toast(e.message, 'err'); }
+    },
+    undo: async () => {
+      const m = Core.lastActive(); if (!m) return;
+      const ok = await confirmBox('Son işlem geri alınsın mı?', Core.TYPE_TR[m.type] + ': ' + m.name + ' × ' + m.qty + (m.personName ? ' (' + m.personName + ')' : '') + ' · ' + fmtDT(m.ts), 'Geri al');
+      if (ok) { Core.undoLast(); toast('Geri alındı'); render(); }
+    },
+    'add-person': async () => {
+      const v = await formModal({ title: 'Yeni kişi', fields: personFields(), ok: 'Kaydet', validate: validatePerson });
+      if (!v) return;
+      try { const p = Core.addPerson(v); personId = p.id; toast('Kişi kaydedildi'); render(); } catch (e) { toast(e.message, 'err'); }
+    },
+    'open-person': (d) => { personId = d.id; render(); },
+    'back-people': () => { personId = null; render(); },
+    'edit-person': async () => {
+      const p = S.people[personId];
+      const v = await formModal({ title: 'Kişiyi düzenle', fields: personFields(p), ok: 'Kaydet', validate: validatePerson });
+      if (!v) return;
+      try { Core.updatePerson(personId, v); toast('Güncellendi'); render(); } catch (e) { toast(e.message, 'err'); }
+    },
+    'del-person': async () => {
+      const p = S.people[personId];
+      if (await confirmBox('Kişi silinsin mi?', p.name + ' ' + p.surname + ' silinecek. Hareket geçmişindeki kayıtları ad olarak kalır.', 'Sil', true)) { Core.deletePerson(personId); personId = null; toast('Silindi'); render(); }
+    },
+    'h-f': (d) => { hFilter = d.f; hLimit = 100; render(); },
+    'h-more': () => { hLimit += 200; render(); },
+    'share-backup': shareBackup,
+    'dl-backup': () => { download('stok-yedek-' + Core.todayISO() + '.json', JSON.stringify(Core.exportAll()), 'application/json'); Core.setMeta('lastBackup', Date.now()); toast('Yedek indirildi'); render(); },
+    'dl-csv': (d) => {
+      const m = { stock: ['guncel-stok', Core.stockCSV], moves: ['hareketler', Core.movesCSV], people: ['kisiler', Core.peopleCSV] }[d.w];
+      download(m[0] + '-' + Core.todayISO() + '.csv', m[1](), 'text/csv;charset=utf-8'); toast('Dosya indirildi');
+    },
+    restore: () => $('#restore-file').click(),
+  };
+  function validatePerson(v) {
+    if (!v.name.trim() || !v.surname.trim()) throw new Error('Ad ve soyad gerekli');
+    if (!v.birth) throw new Error('Doğum tarihi gerekli');
+    if (!v.idNo.trim()) throw new Error('Kimlik veya pasaport numarası gerekli');
+    if (v.idType === 'TC' && !/^\d{11}$/.test(v.idNo.replace(/\s+/g, ''))) throw new Error('T.C. kimlik numarası 11 haneli rakam olmalı');
+  }
+
+  document.addEventListener('click', (e) => {
+    const t = e.target.closest('[data-act],[data-tab],[data-tab-go]'); if (!t) return;
+    if (t.dataset.tab || t.dataset.tabGo) { tab = t.dataset.tab || t.dataset.tabGo; if (tab !== 'kisi') personId = null; render(); $('#view').scrollTop = 0; return; }
+    const f = actions[t.dataset.act]; if (f) f(t.dataset, e);
+  });
+  document.addEventListener('input', (e) => {
+    if (e.target.id === 'stok-q') { stokQ = e.target.value; updateStokList(); }
+    else if (e.target.id === 'kisi-q') { kisiQ = e.target.value; updateKisiList(); }
+  });
+  document.addEventListener('change', async (e) => {
+    if (e.target.id === 'set-remind' || e.target.id === 'set-soon') {
+      const n = Math.floor(Number(e.target.value)); if (!(n > 0)) { toast('1 veya daha büyük bir sayı girin', 'err'); render(); return; }
+      Core.setSetting(e.target.id === 'set-remind' ? 'remindDays' : 'soonDays', n); toast('Kaydedildi');
+    } else if (e.target.id === 'restore-file') {
+      const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+      try {
+        const o = JSON.parse(await f.text());
+        if (!(await confirmBox('Yedek yüklensin mi?', 'Şu anki TÜM veriler silinip yedekteki verilerle değiştirilecek.', 'Evet, yükle', true))) return;
+        Core.importAll(o); toast('Yedek yüklendi'); render();
+      } catch (err) { toast(err.message.startsWith('Bu dosya') || err.message.startsWith('Yedekte') ? err.message : 'Dosya okunamadı', 'err'); }
+    }
+  });
+  $('#sc-manual').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); actions['sc-manual'](); } });
+
+  // ---------- Başlat ----------
+  (async function init() {
+    try { db = await openDB(); await loadAll(); } catch (e) {
+      $('#view').innerHTML = '<div class="card red">Veritabanı açılamadı: ' + esc(e.message) + '. Chrome\'da gizli sekmede olmadığınızdan emin olun.</div>'; return;
+    }
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    render();
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  })();
+  window.__app = { render, Core }; // test için
+})();
