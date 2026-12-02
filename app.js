@@ -4,6 +4,7 @@
   const $ = (s) => document.querySelector(s);
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const trSort = (a, b) => a.localeCompare(b, 'tr');
+  const APP_VERSION = 'v5';
   const STORES = ['products', 'lots', 'people', 'moves', 'meta'];
   let db;
 
@@ -192,43 +193,73 @@
       return '<tr class="' + cls + '"><td>' + (l.id === Core.negId(code) ? 'Eksik (açık bakiye)' : esc(l.lot || '—')) + '</td><td>' + (l.skt ? Core.fmtDate(l.skt) + (l.skt < t ? ' (geçti)' : '') : '—') + '</td><td><b>' + l.qty + '</b></td></tr>';
     }).join('') + '</table>';
   }
+  // Son 20 çıkış: hastaya kullanıldı mı, zayi mi
+  function useLines(code) {
+    const mv = S.moves.filter((m) => m.barcode === code && !m.undone && (m.type === 'out' || m.type === 'waste')).slice(-20).reverse();
+    if (!mv.length) return '<div class="card mu">Bu ürün için henüz çıkış hareketi yok.</div>';
+    const used = mv.filter((m) => m.type === 'out').reduce((x, m) => x + m.qty, 0), lost = mv.filter((m) => m.type === 'waste').reduce((x, m) => x + m.qty, 0);
+    const lotTxt = (m) => {
+      const ls = (m.allocs || []).map((a) => S.lots[a.lotId]).filter((l) => l && l.id.indexOf('neg-') !== 0);
+      return ls.length ? ' · Lot ' + esc(ls.map((l) => (l.lot || '—') + (l.skt ? ' (SKT ' + Core.fmtDate(l.skt) + ')' : '')).join(', ')) : '';
+    };
+    return '<div class="mu" style="margin:4px 0 8px">Son ' + mv.length + ' çıkış (en fazla 20) · hastaya kullanılan: <b>' + used + '</b> adet · zayi: <b>' + lost + '</b> adet</div>' +
+      mv.map((m) => {
+        const waste = m.type === 'waste';
+        return '<div class="row"><div class="grow"><b class="' + (waste ? 'org' : '') + '">' + (waste ? '🗑 Zayi: ' + esc(m.reason || 'belirtilmedi') : '👤 Hastaya kullanıldı: ' + esc(m.personName || 'kişi belirtilmedi')) + '</b>' +
+          '<div class="mv">' + fmtDT(m.ts) + lotTxt(m) + (m.note ? ' · Not: ' + esc(m.note) : '') + '</div></div><div class="qty ' + (waste ? 'org' : '') + '" style="font-size:20px">−' + m.qty + '</div></div>';
+      }).join('');
+  }
   function openProduct(code) {
-    const p = S.products[code]; if (!p) return;
-    const tot = Core.stockOf(code);
-    const o = overlay('<h2>' + esc(p.name) + '</h2><div class="mu">' + esc(p.manual ? 'Barkodsuz ürün' : code) + '</div><div style="margin:8px 0;font-size:20px">Toplam: <b class="' + (tot < 0 ? 'red' : '') + '">' + tot + '</b></div>' + lotTable(code) +
-      '<button class="btn" id="p_w">Elle düş (kırıldı / zayi)</button><button class="btn sec" id="p_r">Adı düzenle</button><button class="btn dng" id="p_d">Ürünü sil</button><button class="btn sec" id="p_c">Kapat</button>');
+    if (!S.products[code]) return;
+    let sub = 'genel';
+    const o = overlay('');
+    const sheet = o.querySelector('.sheet');
     o.onclick = (e) => { if (e.target === o) o.close(); };
-    o.querySelector('#p_c').onclick = () => o.close();
-    o.querySelector('#p_r').onclick = async () => {
-      const v = await formModal({ title: 'Ürün adı', fields: [{ k: 'name', label: 'Ürün adı', value: p.name }], ok: 'Kaydet', validate: (v) => { if (!v.name.trim()) throw new Error('Ad boş olamaz'); } });
-      if (v) { Core.renameProduct(code, v.name); o.close(); render(); toast('Ad güncellendi'); }
+    function draw() {
+      const p = S.products[code]; if (!p) { o.close(); return; }
+      const tot = Core.stockOf(code);
+      const tabs = '<div class="chips"><button class="chip' + (sub === 'genel' ? ' on' : '') + '" data-sub="genel">Genel</button><button class="chip' + (sub === 'detay' ? ' on' : '') + '" data-sub="detay">Ayrıntılar</button></div>';
+      const head = '<h2>' + esc(p.name) + '</h2><div class="mu">' + esc(p.manual ? 'Barkodsuz ürün' : code) + '</div>';
+      const body = sub === 'detay' ? useLines(code) + '<button class="btn sec" id="p_c">Kapat</button>'
+        : '<div style="margin:8px 0;font-size:20px">Toplam: <b class="' + (tot < 0 ? 'red' : '') + '">' + tot + '</b></div>' + lotTable(code) +
+          '<button class="btn" id="p_w">Elle düş (kırıldı / zayi)</button><button class="btn sec" id="p_r">Adı düzenle</button><button class="btn dng" id="p_d">Ürünü sil</button><button class="btn sec" id="p_c">Kapat</button>';
+      sheet.innerHTML = head + tabs + body;
+    }
+    sheet.onclick = async (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      const p = S.products[code]; if (!p) return;
+      if (b.dataset.sub) { sub = b.dataset.sub; draw(); return; }
+      if (b.id === 'p_c') { o.close(); return; }
+      if (b.id === 'p_r') {
+        const v = await formModal({ title: 'Ürün adı', fields: [{ k: 'name', label: 'Ürün adı', value: p.name }], ok: 'Kaydet', validate: (v) => { if (!v.name.trim()) throw new Error('Ad boş olamaz'); } });
+        if (v) { Core.renameProduct(code, v.name); o.close(); render(); toast('Ad güncellendi'); }
+      } else if (b.id === 'p_d') {
+        const n = Core.movesOf(code), t = Core.stockOf(code);
+        const btns = n ? [{ v: 'keep', t: 'Sil, hareket geçmişi kalsın', cls: 'dng' }, { v: 'all', t: 'Sil, hareket geçmişiyle birlikte', cls: 'dng' }] : [{ v: 'all', t: 'Evet, sil', cls: 'dng' }];
+        const c = await choiceBox('Ürün silinsin mi?', p.name + ' tamamen silinecek.' + (t !== 0 ? ' Stokta görünen ' + t + ' adet de silinir.' : '') + (n ? ' Bu ürüne ait ' + n + ' hareket kaydı var. "Geçmiş kalsın" derseniz kayıtlar listelerde görünür ama geri alınamaz.' : '') + ' Bu işlem geri alınamaz.', btns);
+        if (!c) return;
+        try { Core.deleteProduct(code, { keepHistory: c === 'keep' }); o.close(); render(); toast('Ürün silindi'); } catch (err) { toast(err.message, 'err'); }
+      } else if (b.id === 'p_w') {
+        const lots = Core.lotsOf(code).filter((l) => l.qty > 0 && l.id !== Core.negId(code)).sort((x, y) => (x.skt || '9999').localeCompare(y.skt || '9999'));
+        const v = await formModal({
+          title: 'Elle düş: ' + p.name, intro: 'Hareket geçmişinde "Elle düşüldü" olarak görünür.',
+          fields: [
+            { k: 'qty', label: 'Adet', type: 'number', inputmode: 'numeric', value: '1' },
+            { k: 'reason', label: 'Neden', type: 'select', value: 'Kırıldı', options: ['Kırıldı', 'Zayi oldu', 'SKT geçti', 'Sayım farkı', 'Diğer'].map((x) => ({ v: x, t: x })) },
+            { k: 'lotId', label: 'Hangi partiden', type: 'select', value: '', options: [{ v: '', t: 'Otomatik (SKT\'si yakın olandan)' }].concat(lots.map((l) => ({ v: l.id, t: 'Lot ' + (l.lot || '—') + ' · ' + sktText(l.skt) + ' · ' + l.qty + ' adet' }))) },
+            { k: 'note', label: 'Not (isteğe bağlı)', value: '' },
+          ], ok: 'Düş',
+          validate: (v) => { const q = Math.floor(Number(v.qty)); if (!(q > 0)) throw new Error('Adet 1 veya daha büyük olmalı'); },
+        });
+        if (!v) return;
+        try {
+          const r = Core.waste(code, Number(v.qty), { reason: v.reason, note: v.note, lotId: v.lotId || undefined });
+          o.close(); render(); toast(r.move.qty + ' adet düşüldü (' + v.reason + ')', r.deficit ? 'warn' : '');
+          if (r.deficit) toast('Stok yetmedi, ' + r.deficit + ' adet eksiye düştü', 'warn');
+        } catch (err) { toast(err.message, 'err'); }
+      }
     };
-    o.querySelector('#p_d').onclick = async () => {
-      const n = Core.movesOf(code), t = Core.stockOf(code);
-      const btns = n ? [{ v: 'keep', t: 'Sil, hareket geçmişi kalsın', cls: 'dng' }, { v: 'all', t: 'Sil, hareket geçmişiyle birlikte', cls: 'dng' }] : [{ v: 'all', t: 'Evet, sil', cls: 'dng' }];
-      const c = await choiceBox('Ürün silinsin mi?', p.name + ' tamamen silinecek.' + (t !== 0 ? ' Stokta görünen ' + t + ' adet de silinir.' : '') + (n ? ' Bu ürüne ait ' + n + ' hareket kaydı var. "Geçmiş kalsın" derseniz kayıtlar listelerde görünür ama geri alınamaz.' : '') + ' Bu işlem geri alınamaz.', btns);
-      if (!c) return;
-      try { Core.deleteProduct(code, { keepHistory: c === 'keep' }); o.close(); render(); toast('Ürün silindi'); } catch (e) { toast(e.message, 'err'); }
-    };
-    o.querySelector('#p_w').onclick = async () => {
-      const lots = Core.lotsOf(code).filter((l) => l.qty > 0 && l.id !== Core.negId(code)).sort((a, b) => (a.skt || '9999').localeCompare(b.skt || '9999'));
-      const v = await formModal({
-        title: 'Elle düş: ' + p.name, intro: 'Hareket geçmişinde "Elle düşüldü" olarak görünür.',
-        fields: [
-          { k: 'qty', label: 'Adet', type: 'number', inputmode: 'numeric', value: '1' },
-          { k: 'reason', label: 'Neden', type: 'select', value: 'Kırıldı', options: ['Kırıldı', 'Zayi oldu', 'SKT geçti', 'Sayım farkı', 'Diğer'].map((x) => ({ v: x, t: x })) },
-          { k: 'lotId', label: 'Hangi partiden', type: 'select', value: '', options: [{ v: '', t: 'Otomatik (SKT\'si yakın olandan)' }].concat(lots.map((l) => ({ v: l.id, t: 'Lot ' + (l.lot || '—') + ' · ' + sktText(l.skt) + ' · ' + l.qty + ' adet' }))) },
-          { k: 'note', label: 'Not (isteğe bağlı)', value: '' },
-        ], ok: 'Düş',
-        validate: (v) => { const q = Math.floor(Number(v.qty)); if (!(q > 0)) throw new Error('Adet 1 veya daha büyük olmalı'); },
-      });
-      if (!v) return;
-      try {
-        const r = Core.waste(code, Number(v.qty), { reason: v.reason, note: v.note, lotId: v.lotId || undefined });
-        o.close(); render(); toast(r.move.qty + ' adet düşüldü (' + v.reason + ')', r.deficit ? 'warn' : '');
-        if (r.deficit) toast('Stok yetmedi, ' + r.deficit + ' adet eksiye düştü', 'warn');
-      } catch (e) { toast(e.message, 'err'); }
-    };
+    draw();
   }
 
   // ---------- Giriş ----------
@@ -307,6 +338,7 @@
       '<button class="btn sec" data-act="dl-csv" data-w="moves">Excel için: Hareketler (.csv)</button>' +
       '<button class="btn sec" data-act="dl-csv" data-w="people">Excel için: Kişiler (.csv)</button>' +
       '<button class="btn dng" data-act="restore">Yedekten geri yükle</button><input id="restore-file" type="file" accept=".json,application/json,text/plain" hidden>' +
+      '<div class="card" style="margin-top:12px"><b>Uygulama sürümü: ' + APP_VERSION + '</b><div class="mu">Yeni özellik eklediğimde ekranda görünmüyorsa internet açıkken aşağıdaki düğmeye basın. Verileriniz silinmez.</div><button class="btn sec" data-act="update-app">🔄 Uygulamayı güncelle</button></div>' +
       '<div class="card" style="margin-top:12px"><b>Ayarlar</b><label for="set-remind">Kaç günde bir yedek hatırlatılsın</label><input id="set-remind" type="number" inputmode="numeric" min="1" value="' + Core.setting('remindDays') + '">' +
       '<label for="set-soon">SKT kaç gün kala "yaklaşıyor" sayılsın</label><input id="set-soon" type="number" inputmode="numeric" min="1" value="' + Core.setting('soonDays') + '"></div>';
   }
@@ -551,6 +583,16 @@
       download(m[0] + '-' + Core.todayISO() + '.csv', m[1](), 'text/csv;charset=utf-8'); toast('Dosya indirildi');
     },
     restore: () => $('#restore-file').click(),
+    'update-app': async () => {
+      if (!navigator.onLine) { toast('İnternet kapalı, güncelleme indirilemiyor', 'err'); return; }
+      try {
+        const names = (await caches.keys()).filter((k) => k.indexOf('stoktakip-') === 0), files = ['./', 'index.html', 'core.js', 'app.js', 'sw.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
+        const fresh = await Promise.all(files.map((f) => fetch(f, { cache: 'reload' }).then((r) => { if (!r.ok) throw new Error(f + ' indirilemedi'); return r; })));
+        for (const n of names) { const c = await caches.open(n); await Promise.all(files.map((f, i) => c.put(f, fresh[i].clone()))); }
+        const reg = await navigator.serviceWorker.getRegistration(); if (reg) await reg.update();
+        toast('Güncellendi, yeniden başlatılıyor'); setTimeout(() => location.reload(), 600);
+      } catch (e) { toast('Güncelleme olmadı: ' + e.message, 'err'); }
+    },
   };
   function validatePerson(v) {
     if (!v.name.trim() || !v.surname.trim()) throw new Error('Ad ve soyad gerekli');
