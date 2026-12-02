@@ -1,6 +1,7 @@
 'use strict';
 // Çevrimdışı çalışma: uygulama dosyalarını telefona önbelleğe alır.
-const CACHE = 'stoktakip-v1';
+// Önce önbellekten açar (hızlı, internetsiz), internet varsa arkada yeni sürümü indirir.
+const CACHE = 'stoktakip-v2';
 const FILES = ['./', 'index.html', 'core.js', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
@@ -10,5 +11,10 @@ self.addEventListener('activate', (e) => {
 });
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
-  e.respondWith(caches.match(e.request, { ignoreSearch: true }).then((hit) => hit || fetch(e.request)));
+  e.respondWith(caches.open(CACHE).then(async (c) => {
+    const hit = await c.match(e.request, { ignoreSearch: true });
+    const net = fetch(e.request).then((r) => { if (r && r.ok) c.put(e.request, r.clone()); return r; }).catch(() => null);
+    if (hit) { e.waitUntil(net); return hit; }
+    return (await net) || Response.error();
+  }));
 });

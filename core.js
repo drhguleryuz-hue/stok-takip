@@ -58,6 +58,7 @@ const Core = (function () {
     const p = S.products[barcode]; if (!p) throw new Error('Ürün kayıtlı değil');
     const ch = newCh(), allocs = [];
     const lot = String(opt.lot || '').trim(), skt = opt.skt || null;
+    if (!skt || !/^\d{4}-\d{2}-\d{2}$/.test(skt) || skt < '2000-01-01') throw new Error('Son kullanma tarihi (SKT) girilmeden stok eklenemez');
     const neg = S.lots[negId(barcode)];
     let rest = qty;
     if (neg && neg.qty < 0) {

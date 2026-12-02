@@ -184,7 +184,7 @@
 
   // ---------- Giriş ----------
   function viewGiris() {
-    return backupBanner() + '<div class="card"><b>Bu seferki ürünlerin parti bilgisi</b><div class="mu">Boş bırakabilirsiniz. Girerseniz kamerayla okuttuğunuz her ürün bu lot ve SKT ile kaydedilir.</div>' +
+    return backupBanner() + '<div class="card"><b>Bu seferki ürünlerin parti bilgisi</b><div class="mu">SKT\'yi buraya yazarsanız okuttuğunuz her ürün bu parti bilgisiyle eklenir. <b>Boş bırakırsanız</b> her ürünü okutunca lot/SKT ekranı kendiliğinden açılır. SKT girilmeden stok eklenemez.</div>' +
       '<label for="in-lot">Seri / Lot no</label><input id="in-lot" autocomplete="off" value="' + esc(giris.lot) + '">' +
       '<label for="in-skt">Son kullanma tarihi (SKT)</label><input id="in-skt" type="date" value="' + esc(giris.skt) + '"></div>' +
       '<button class="btn" data-act="start-in">📷 Kamerayı aç, okutarak stok ekle</button>' +
@@ -331,18 +331,35 @@
     const l = ctx.last, p = S.products[l.barcode], tot = Core.stockOf(l.barcode);
     const isIn = ctx.mode === 'in';
     const extra = isIn ? [5, 10] : [5, 10];
-    return '<div class="nm">' + esc(l.name) + '</div><div>' + (isIn ? '+' : '−') + l.qty + ' adet ' + (isIn ? 'eklendi' : (ctx.person.name + ' ' + ctx.person.surname + ' için düşüldü')) + ' · Toplam stok: <b class="' + (tot < 0 ? 'red' : '') + '">' + tot + '</b></div>' +
+    return '<div class="nm">' + esc(l.name) + '</div>' + (isIn ? '<div class="mv">Lot ' + esc(l.lot || '—') + ' · SKT ' + Core.fmtDate(l.skt) + '</div>' : '') + '<div>' + (isIn ? '+' : '−') + l.qty + ' adet ' + (isIn ? 'eklendi' : (ctx.person.name + ' ' + ctx.person.surname + ' için düşüldü')) + ' · Toplam stok: <b class="' + (tot < 0 ? 'red' : '') + '">' + tot + '</b></div>' +
       (l.deficit ? '<div class="red"><b>⚠ Stok yetersizdi, ' + l.deficit + ' adet eksiye düştü.</b></div>' : '') +
-      '<div class="mini">' + extra.map((n) => '<button data-act="sc-plus" data-n="' + n + '">' + (isIn ? '+' : '−') + n + '</button>').join('') + '<button data-act="sc-qty">Adet gir</button><button data-act="sc-undo">↩ Geri al</button></div>' +
+      '<div class="mini">' + extra.map((n) => '<button data-act="sc-plus" data-n="' + n + '">' + (isIn ? '+' : '−') + n + '</button>').join('') + '<button data-act="sc-qty">Adet gir</button>' + (isIn ? '<button data-act="sc-batch">Lot/SKT değiştir</button>' : '') + '<button data-act="sc-undo">↩ Geri al</button></div>' +
       '<div class="mv">Bu oturumda ' + ctx.count + ' işlem</div>';
+  }
+  // SKT kendiliğinden gelmiyorsa parti ekranı açılır; doldurulmadan ekleme yapılmaz.
+  function askBatch(p, cur) {
+    cur = cur || {};
+    return formModal({
+      title: 'Parti bilgisi', intro: p.name + ' · SKT girilmeden stok eklenemez.',
+      fields: [
+        { k: 'lot', label: 'Seri / Lot no', value: cur.lot != null ? cur.lot : ctx.lot || '' },
+        { k: 'skt', label: 'Son kullanma tarihi (SKT) *', type: 'date', value: cur.skt || '' },
+      ], ok: 'Kaydet ve ekle',
+      validate: (v) => { if (!v.skt) throw new Error('SKT zorunlu, boş bırakılamaz'); if (v.skt < '2000-01-01') throw new Error('SKT geçersiz görünüyor, yılı kontrol edin'); },
+    }).then((v) => (v ? { lot: v.lot.trim(), skt: v.skt } : null));
   }
   async function scanHandler(code) {
     const p = await resolveProduct(code); if (!p) return;
+    if (ctx.mode === 'in' && !ctx.batch[p.barcode]) {
+      const b = ctx.skt ? { lot: ctx.lot, skt: ctx.skt } : await askBatch(p);
+      if (!b) { toast('SKT girilmediği için eklenmedi', 'warn'); return; }
+      ctx.batch[p.barcode] = b;
+    }
     applyQty(p.barcode, 1);
   }
   function applyQty(barcode, n) {
     let r;
-    if (ctx.mode === 'in') r = Core.addIn(barcode, n, { lot: ctx.lot, skt: ctx.skt });
+    if (ctx.mode === 'in') r = Core.addIn(barcode, n, ctx.batch[barcode]);
     else r = Core.out(barcode, n, ctx.person);
     ctx.last = Object.assign({}, r.move, { deficit: r.deficit || 0 }); ctx.count++;
     beep(r.deficit ? 330 : 880);
@@ -350,7 +367,7 @@
   }
   function startIn() {
     giris.lot = $('#in-lot').value.trim(); giris.skt = $('#in-skt').value || '';
-    ctx = { mode: 'in', lot: giris.lot, skt: giris.skt || null, last: null, count: 0 };
+    ctx = { mode: 'in', lot: giris.lot, skt: giris.skt || null, last: null, count: 0, batch: {} };
     Scanner.open('Stok girişi' + (giris.lot || giris.skt ? ' · ' + (giris.lot ? 'Lot ' + giris.lot : '') + (giris.skt ? ' SKT ' + Core.fmtDate(giris.skt) : '') : ''), scanHandler);
   }
   function startOut() {
@@ -374,6 +391,12 @@
       if (!ctx || !ctx.last) return;
       const v = await formModal({ title: 'Kaç adet?', intro: ctx.last.name, fields: [{ k: 'n', label: 'Adet', type: 'number', inputmode: 'numeric', value: '10' }], ok: ctx.mode === 'in' ? 'Ekle' : 'Düş', validate: (v) => { if (!(Math.floor(Number(v.n)) > 0)) throw new Error('Adet 1 veya daha büyük olmalı'); } });
       if (v) applyQty(ctx.last.barcode, Number(v.n));
+    },
+    'sc-batch': async () => {
+      if (!ctx || !ctx.last) return;
+      const p = S.products[ctx.last.barcode];
+      const b = await askBatch(p, ctx.batch[p.barcode]);
+      if (b) { ctx.batch[p.barcode] = b; toast('Sonraki okutmalar yeni lot/SKT ile eklenecek'); }
     },
     'sc-undo': () => {
       try {
