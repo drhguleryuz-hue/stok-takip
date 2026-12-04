@@ -31,13 +31,43 @@ const Core = (function () {
   function setMeta(k, v) { S.meta[k] = v; const ch = newCh(); ch.meta.push({ k, v }); commit(ch); }
   function setSetting(k, v) { setMeta('settings', Object.assign({}, S.meta.settings || {}, { [k]: v })); }
 
+  // Kod → ürün. Ürünün asıl barkodu ya da ona bağlanan ek kodlar (aliases) eşleşir.
+  function findProduct(code) {
+    code = String(code == null ? '' : code).trim(); if (!code) return null;
+    if (S.products[code]) return S.products[code];
+    return Object.values(S.products).find((p) => (p.aliases || []).indexOf(code) >= 0) || null;
+  }
+  function addAlias(barcode, code) {
+    const p = S.products[barcode]; if (!p) throw new Error('Ürün bulunamadı');
+    code = String(code || '').trim(); if (!code) throw new Error('Kod boş');
+    const ex = findProduct(code); if (ex) throw new Error('Bu kod zaten kayıtlı: ' + ex.name);
+    p.aliases = (p.aliases || []).concat(code);
+    const ch = newCh(); ch.products.push(p); commit(ch); return p;
+  }
+  // Okunan koda benzeyen kayıtlı ürünler: baştaki sıfır farkı, bir kodun diğerini içermesi, tek hane farkı
+  function similarProducts(code) {
+    code = String(code || '').trim(); const norm = (c) => c.replace(/^0+/, ''); const out = [];
+    for (const p of Object.values(S.products)) {
+      let best = 0;
+      for (const k of [p.barcode].concat(p.aliases || [])) {
+        if (p.manual && k === p.barcode) continue;
+        if (norm(k) === norm(code)) best = Math.max(best, 3);
+        else if (/^\d+$/.test(k) && /^\d+$/.test(code)) {
+          if (Math.min(k.length, code.length) >= 6 && (k.indexOf(code) >= 0 || code.indexOf(k) >= 0)) best = Math.max(best, 2);
+          else if (k.length === code.length) { let d = 0; for (let i = 0; i < k.length; i++) if (k[i] !== code[i]) d++; if (d <= 1) best = Math.max(best, 2); }
+        }
+      }
+      if (best) out.push({ p, best });
+    }
+    return out.sort((a, b) => b.best - a.best).map((x) => x.p);
+  }
   const newManualCode = () => 'M-' + uid();
   const codeLabel = (b) => (S.products[b] && S.products[b].manual ? 'Barkodsuz' : b);
   function createProduct(barcode, name, opts) {
     barcode = String(barcode || '').trim(); name = String(name || '').trim();
     if (!barcode) throw new Error('Barkod boş');
     if (!name) throw new Error('Ürün adı boş');
-    if (S.products[barcode]) throw new Error('Bu barkod zaten kayıtlı');
+    if (S.products[barcode] || findProduct(barcode)) throw new Error('Bu barkod zaten kayıtlı');
     const dup = Object.values(S.products).find((x) => x.name.toLocaleLowerCase('tr') === name.toLocaleLowerCase('tr'));
     if (opts && opts.manual && dup) throw new Error('Bu isimde bir ürün zaten var: ' + dup.name);
     const p = { barcode, name, created: Date.now() };
@@ -278,7 +308,7 @@ const Core = (function () {
 
   return {
     S, setCommit: (f) => { commit = f; }, uid, todayISO, addDays, fmtDate, fmtTs, ageOf, setting, setSetting, setMeta,
-    lotsOf, stockOf, createProduct, renameProduct, deleteProduct, movesOf, newManualCode, codeLabel, addIn, out, waste, setLastQty, undoLast, lastActive, expiryInfo,
+    lotsOf, stockOf, createProduct, findProduct, addAlias, similarProducts, renameProduct, deleteProduct, movesOf, newManualCode, codeLabel, addIn, out, waste, setLastQty, undoLast, lastActive, expiryInfo,
     addPerson, updatePerson, deletePerson, exportAll, importAll, stockCSV, movesCSV, peopleCSV, dueBackup, negId, TYPE_TR,
   };
 })();

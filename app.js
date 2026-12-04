@@ -4,7 +4,7 @@
   const $ = (s) => document.querySelector(s);
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const trSort = (a, b) => a.localeCompare(b, 'tr');
-  const APP_VERSION = 'v5';
+  const APP_VERSION = 'v6';
   const STORES = ['products', 'lots', 'people', 'moves', 'meta'];
   let db;
 
@@ -219,7 +219,7 @@
       const p = S.products[code]; if (!p) { o.close(); return; }
       const tot = Core.stockOf(code);
       const tabs = '<div class="chips"><button class="chip' + (sub === 'genel' ? ' on' : '') + '" data-sub="genel">Genel</button><button class="chip' + (sub === 'detay' ? ' on' : '') + '" data-sub="detay">Ayrıntılar</button></div>';
-      const head = '<h2>' + esc(p.name) + '</h2><div class="mu">' + esc(p.manual ? 'Barkodsuz ürün' : code) + '</div>';
+      const head = '<h2>' + esc(p.name) + '</h2><div class="mu">' + esc(p.manual ? 'Barkodsuz ürün' : code) + '</div>' + ((p.aliases || []).length ? '<div class="mu">Bağlı ek kodlar: ' + esc(p.aliases.join(', ')) + '</div>' : '');
       const body = sub === 'detay' ? useLines(code) + '<button class="btn sec" id="p_c">Kapat</button>'
         : '<div style="margin:8px 0;font-size:20px">Toplam: <b class="' + (tot < 0 ? 'red' : '') + '">' + tot + '</b></div>' + lotTable(code) +
           '<button class="btn" id="p_w">Elle düş (kırıldı / zayi)</button><button class="btn sec" id="p_r">Adı düzenle</button><button class="btn dng" id="p_d">Ürünü sil</button><button class="btn sec" id="p_c">Kapat</button>';
@@ -339,8 +339,14 @@
       '<button class="btn sec" data-act="dl-csv" data-w="people">Excel için: Kişiler (.csv)</button>' +
       '<button class="btn dng" data-act="restore">Yedekten geri yükle</button><input id="restore-file" type="file" accept=".json,application/json,text/plain" hidden>' +
       '<div class="card" style="margin-top:12px"><b>Uygulama sürümü: ' + APP_VERSION + '</b><div class="mu">Yeni özellik eklediğimde ekranda görünmüyorsa internet açıkken aşağıdaki düğmeye basın. Verileriniz silinmez.</div><button class="btn sec" data-act="update-app">🔄 Uygulamayı güncelle</button></div>' +
+      '<div class="card" style="margin-top:12px"><b>Son okutulan kodlar</b><div class="mu">Okuyucunun gördüğü kodlar. Bir ürün tanınmazsa buraya bakıp bana gönderin.</div>' + scanLogHtml() + '</div>' +
       '<div class="card" style="margin-top:12px"><b>Ayarlar</b><label for="set-remind">Kaç günde bir yedek hatırlatılsın</label><input id="set-remind" type="number" inputmode="numeric" min="1" value="' + Core.setting('remindDays') + '">' +
       '<label for="set-soon">SKT kaç gün kala "yaklaşıyor" sayılsın</label><input id="set-soon" type="number" inputmode="numeric" min="1" value="' + Core.setting('soonDays') + '"></div>';
+  }
+  function scanLogHtml() {
+    const log = (S.meta.scanLog || []).slice().reverse().slice(0, 15);
+    if (!log.length) return '<div class="mu" style="margin-top:6px">Henüz okutma yok.</div>';
+    return '<table>' + log.map((x) => '<tr><td>' + esc(Core.fmtTs(x.t).replace(/\.\d{4}/, '')) + '</td><td><b>' + esc(x.c) + '</b></td><td>' + esc(x.f) + '</td><td>' + (x.k ? '<span class="grn">kayıtlı</span>' : '<span class="org">yeni</span>') + '</td></tr>').join('') + '</table>';
   }
   function download(name, text, type) {
     const a = document.createElement('a'); const url = URL.createObjectURL(new Blob([text], { type }));
@@ -361,7 +367,9 @@
 
   // ---------- Kamera okuyucu ----------
   const Scanner = (function () {
-    let stream, det, timer, busy = false, lastCode = '', lastAt = 0, handler = null, track = null;
+    let stream, det, timer, busy = false, lastCode = '', lastAt = 0, handler = null, track = null, cand = null;
+    const eanOk = (s) => { if (!/^\d+$/.test(s)) return false; const d = s.split('').map(Number), chk = d.pop(); let sum = 0; d.reverse().forEach((x, i) => (sum += x * (i % 2 === 0 ? 3 : 1))); return (10 - (sum % 10)) % 10 === chk; };
+    const validCode = (v, f) => (f === 'ean_13' || f === 'ean_8' || f === 'upc_a' ? eanOk(v) : true);
     const video = $('#sc-video');
     const msg = (t) => { const m = $('#sc-msg'); m.hidden = !t; m.textContent = t || ''; };
     async function open(title, onCode) {
@@ -377,7 +385,8 @@
       video.srcObject = stream; await video.play().catch(() => {});
       track = stream.getVideoTracks()[0];
       try { if (track.getCapabilities && track.getCapabilities().torch) $('#sc-torch').hidden = false; } catch (e) { /* fener yok */ }
-      let formats = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'code_93', 'itf', 'codabar', 'qr_code', 'data_matrix', 'pdf417', 'aztec'];
+      // ITF/Codabar/Code39 gibi türler çizgili etiketlerde yanlış kısa kod üretebildiği için kapalı
+      let formats = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'qr_code', 'data_matrix'];
       try { const sup = await BarcodeDetector.getSupportedFormats(); formats = formats.filter((f) => sup.includes(f)); } catch (e) { /* hepsini dene */ }
       det = new BarcodeDetector({ formats });
       timer = setInterval(tick, 180);
@@ -386,15 +395,17 @@
       if (busy || video.readyState < 2) return;
       try {
         const r = await det.detect(video); if (!r.length) return;
-        const v = String(r[0].rawValue || '').trim(); if (!v) return;
+        const v = String(r[0].rawValue || '').trim(), fmt = r[0].format || '?'; if (!v || !validCode(v, fmt)) return;
         const now = Date.now();
         if (v === lastCode && now - lastAt < 2000) { lastAt = now; return; }
-        lastCode = v; lastAt = now; await feed(v);
+        // Yanlış okumayı önlemek için aynı kod üst üste iki karede görülmeli
+        if (!cand || cand.v !== v || now - cand.t > 900) { cand = { v, t: now }; return; }
+        cand = null; lastCode = v; lastAt = now; await feed(v, fmt);
       } catch (e) { /* bir kare okunamadı, devam */ }
     }
-    async function feed(v) {
+    async function feed(v, fmt) {
       if (busy) return; busy = true;
-      try { await handler(v); } catch (e) { toast(e.message, 'err'); }
+      try { await handler(v, fmt || 'elle'); } catch (e) { toast(e.message, 'err'); }
       busy = false; lastAt = Date.now();
     }
     function close() {
@@ -407,11 +418,23 @@
   })();
 
   let ctx = null;
-  async function resolveProduct(code) {
-    let p = S.products[code]; if (p) return p;
-    const v = await formModal({ title: 'Yeni ürün', intro: 'Bu barkod ilk kez okutuldu: ' + code, fields: [{ k: 'name', label: 'Ürün adı', value: '' }], ok: 'Kaydet', validate: (v) => { if (!v.name.trim()) throw new Error('Ürün adı gerekli'); } });
+  async function resolveProduct(code, fmt) {
+    const known = Core.findProduct(code); if (known) return known;
+    const sim = Core.similarProducts(code), simIds = new Set(sim.map((x) => x.barcode));
+    const rest = Object.values(S.products).filter((x) => !simIds.has(x.barcode)).sort((x, y) => trSort(x.name, y.name));
+    const opts = [{ v: '', t: 'Yeni ürün (adını aşağıya yazın)' }].concat(sim.map((x) => ({ v: x.barcode, t: 'Benzer: ' + x.name })), rest.map((x) => ({ v: x.barcode, t: x.name })));
+    const v = await formModal({
+      title: 'Bu kod kayıtlı değil', intro: 'Okunan kod: ' + code + ' · tür: ' + (fmt || '?') + ' · ' + code.length + ' karakter. Daha önce kaydettiğiniz bir ürünse listeden seçin, yeni ürünse adını yazın.',
+      fields: [{ k: 'link', label: 'Bu kod hangi ürüne ait?', type: 'select', value: '', options: opts }, { k: 'name', label: 'Yeni ürünse adı', value: '' }], ok: 'Kaydet',
+      validate: (v) => { if (!v.link && !v.name.trim()) throw new Error('Yeni ürün için ad yazın ya da listeden bir ürün seçin'); },
+    });
     if (!v) return null;
+    if (v.link) { Core.addAlias(v.link, code); toast('Kod "' + S.products[v.link].name + '" ürününe bağlandı'); return S.products[v.link]; }
     return Core.createProduct(code, v.name);
+  }
+  function logScan(code, fmt, known) {
+    const log = (S.meta.scanLog || []).slice(-29); log.push({ t: Date.now(), c: code, f: fmt || '?', k: !!known });
+    Core.setMeta('scanLog', log);
   }
   function setInfo(html, cls) { $('#sc-info').innerHTML = '<div class="info ' + (cls || '') + '">' + html + '</div>'; }
   function infoHtml() {
@@ -444,8 +467,9 @@
       validate: (v) => { if (!v.skt) throw new Error('SKT zorunlu, boş bırakılamaz'); if (v.skt < '2000-01-01') throw new Error('SKT geçersiz görünüyor, yılı kontrol edin'); },
     }).then((v) => (v ? { lot: v.lot.trim(), skt: v.skt } : null));
   }
-  async function scanHandler(code) {
-    const p = await resolveProduct(code); if (!p) return;
+  async function scanHandler(code, fmt) {
+    logScan(code, fmt, !!Core.findProduct(code));
+    const p = await resolveProduct(code, fmt); if (!p) return;
     if (ctx.mode === 'in' && !ctx.batch[p.barcode]) {
       const b = ctx.skt ? { lot: ctx.lot, skt: ctx.skt } : await askBatch(p);
       if (!b) { toast('SKT girilmediği için eklenmedi', 'warn'); return; }
